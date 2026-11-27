@@ -37,6 +37,7 @@ import org.kirikick.api.question.domain.QuestionPreset;
 import org.kirikick.api.question.domain.QuestionPresetChoice;
 import org.kirikick.api.reward.domain.RewardPreset;
 import org.kirikick.api.room.domain.Room;
+import org.kirikick.api.roommembership.domain.RoomMembership;
 import org.kirikick.api.user.domain.User;
 import org.kirikick.api.user.repository.UserRepository;
 import org.kirikick.testsupport.postgres.PostgresTestDatabase;
@@ -1013,6 +1014,7 @@ class OpenRoomHttpConcurrencyPostgresTest {
         QuestionPreset.class,
         QuestionPresetChoice.class,
         Room.class,
+        RoomMembership.class,
         Game.class,
         Choice.class
       })

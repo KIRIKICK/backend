@@ -28,6 +28,7 @@ import org.kirikick.api.question.domain.QuestionPreset;
 import org.kirikick.api.question.domain.QuestionPresetChoice;
 import org.kirikick.api.reward.domain.RewardPreset;
 import org.kirikick.api.room.domain.Room;
+import org.kirikick.api.roommembership.domain.RoomMembership;
 import org.kirikick.api.user.domain.User;
 import org.kirikick.api.user.domain.UserStatus;
 import org.kirikick.api.user.repository.UserRepository;
@@ -95,7 +96,7 @@ class OpenRoomHttpSecurityPostgresTest {
                     """)
                 .query(String.class)
                 .list())
-        .containsExactly("1", "2", "3", "4", "5", "6");
+        .containsExactly("1", "2", "3", "4", "5", "6", "7");
   }
 
   @Test
@@ -410,6 +411,7 @@ class OpenRoomHttpSecurityPostgresTest {
         QuestionPreset.class,
         QuestionPresetChoice.class,
         Room.class,
+        RoomMembership.class,
         Game.class,
         Choice.class
       })
