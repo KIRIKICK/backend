@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import jakarta.persistence.EntityManagerFactory;
 import java.sql.SQLException;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.AfterAll;
@@ -155,5 +156,187 @@ class PublicationSchemaMigrationTest {
             """)
         .query()
         .listOfRows();
+  }
+
+  @Test
+  @DisplayName("V7: 기존 데이터를 보존하면서 유한 만료 기록용 부분 인덱스를 추가한다")
+  void migratesV5ThroughV6ToV7WithoutChangingExistingRows() throws SQLException {
+    String schema = POSTGRES.newSchema();
+    try (var pool = POSTGRES.openSchema(schema)) {
+      JdbcClient jdbc = JdbcClient.create(pool);
+      assertThat(PublicationPhase1Postgres.flyway(pool, schema, "5").migrate().migrationsExecuted)
+          .isEqualTo(5);
+      long userId =
+          jdbc.sql(
+                  """
+                  insert into users (uuid, display_name, status, created_at, updated_at)
+                  values (gen_random_uuid(), 'v7 legacy user', 'ACTIVE', now(), now()) returning id
+                  """)
+              .query(Long.class)
+              .single();
+      jdbc.sql(
+              """
+              insert into publication_idempotency (user_id, request_key, normalized_input)
+              values (:userId, 'v7-legacy-key', '{}'::jsonb)
+              """)
+          .param("userId", userId)
+          .update();
+      long finiteGame = insertCompletedLegacyGame(jdbc, userId, "finite");
+      long nonfiniteGame = insertCompletedLegacyGame(jdbc, userId, "nonfinite");
+      jdbc.sql(
+              """
+              insert into publication_idempotency (user_id, request_key, normalized_input, game_id, record_expires_at)
+              values (:userId, 'v7-finite-key', '{}'::jsonb, :gameId, '2000-01-01T00:00:00Z'::timestamptz),
+                     (:userId, 'v7-nonfinite-key', '{}'::jsonb, :nonfiniteGame, 'infinity'::timestamptz)
+              """)
+          .param("userId", userId)
+          .param("gameId", finiteGame)
+          .param("nonfiniteGame", nonfiniteGame)
+          .update();
+      List<Map<String, Object>> v5History = history(jdbc);
+      Map<String, List<String>> v5Snapshot = domainSnapshot(jdbc);
+      assertThat(PublicationPhase1Postgres.flyway(pool, schema, "6").migrate().migrationsExecuted)
+          .isOne();
+      List<Map<String, Object>> v6History = history(jdbc);
+      Map<String, List<String>> afterV6 = domainSnapshot(jdbc);
+      v5Snapshot.forEach((table, rows) -> assertThat(afterV6.get(table)).containsAll(rows));
+      long questionCount =
+          jdbc.sql("select count(*) from question_presets").query(Long.class).single();
+      long rewardCount = jdbc.sql("select count(*) from reward_presets").query(Long.class).single();
+      MvpPresetSeedMigrationPostgresTest.assertCatalog(jdbc, 2);
+      Map<String, List<String>> v6Snapshot = domainSnapshot(jdbc);
+      assertThat(PublicationPhase1Postgres.flyway(pool, schema, "7").migrate().migrationsExecuted)
+          .isOne();
+      PublicationPhase1Postgres.flyway(pool, schema, "7").validate();
+      assertThat(history(jdbc).subList(0, 5)).isEqualTo(v5History);
+      assertThat(history(jdbc).subList(0, 6)).isEqualTo(v6History);
+      assertThat(domainSnapshot(jdbc)).isEqualTo(v6Snapshot);
+      assertThat(
+              jdbc.sql(
+                      "select count(*) from publication_idempotency where user_id = :userId and request_key = 'v7-legacy-key'")
+                  .param("userId", userId)
+                  .query(Long.class)
+                  .single())
+          .isOne();
+      assertThat(jdbc.sql("select count(*) from question_presets").query(Long.class).single())
+          .isEqualTo(questionCount);
+      assertThat(jdbc.sql("select count(*) from reward_presets").query(Long.class).single())
+          .isEqualTo(rewardCount);
+      assertThat(history(jdbc))
+          .extracting(row -> row.get("version"))
+          .containsExactly("1", "2", "3", "4", "5", "6", "7");
+      Map<String, Object> index =
+          jdbc.sql(
+                  """
+                  select pg_get_indexdef(i.indexrelid, 1, true) as first_key,
+                         pg_get_indexdef(i.indexrelid, 2, true) as second_key,
+                         pg_get_indexdef(i.indexrelid, 3, true) as third_key,
+                         pg_get_expr(i.indpred, i.indrelid) as predicate
+                  from pg_index i join pg_class c on c.oid = i.indexrelid
+                  where c.relname = 'idx_publication_idempotency_expired_complete_finite'
+                  and c.relnamespace = current_schema()::regnamespace
+                  """)
+              .query()
+              .singleRow();
+      assertThat(index)
+          .containsEntry("first_key", "record_expires_at")
+          .containsEntry("second_key", "user_id")
+          .containsEntry("third_key", "request_key");
+      assertThat((String) index.get("predicate"))
+          .isEqualTo(
+              "((game_id IS NOT NULL) AND (record_expires_at IS NOT NULL) AND isfinite(record_expires_at))");
+    }
+  }
+
+  @Test
+  @DisplayName("V7: 빈 스키마는 V1부터 V7까지의 history와 finite index를 설치한다")
+  void migratesFreshSchemaThroughV7() throws SQLException {
+    String schema = POSTGRES.newSchema();
+    try (var pool = POSTGRES.openSchema(schema)) {
+      JdbcClient jdbc = JdbcClient.create(pool);
+      var flyway = PublicationPhase1Postgres.flyway(pool, schema, "7");
+      assertThat(flyway.migrate().migrationsExecuted).isEqualTo(7);
+      flyway.validate();
+      assertThat(history(jdbc))
+          .extracting(row -> row.get("version"))
+          .containsExactly("1", "2", "3", "4", "5", "6", "7");
+      assertThat(
+              jdbc.sql(
+                      "select count(*) from pg_class where relnamespace = current_schema()::regnamespace and relname = 'idx_publication_idempotency_expired_complete_finite'")
+                  .query(Long.class)
+                  .single())
+          .isOne();
+    }
+  }
+
+  private static Map<String, List<String>> domainSnapshot(JdbcClient jdbc) {
+    Map<String, List<String>> snapshot = new LinkedHashMap<>();
+    for (String table :
+        List.of(
+            "users",
+            "question_presets",
+            "question_preset_choices",
+            "reward_presets",
+            "rooms",
+            "games",
+            "choices",
+            "publication_idempotency")) {
+      snapshot.put(
+          table,
+          jdbc.sql("select to_jsonb(t)::text from " + table + " t order by to_jsonb(t)::text")
+              .query(String.class)
+              .list());
+    }
+    return snapshot;
+  }
+
+  private static long insertCompletedLegacyGame(JdbcClient jdbc, long userId, String suffix) {
+    long rewardId =
+        jdbc.sql("insert into reward_presets(title, description) values (?, ?) returning id")
+            .params("legacy reward " + suffix, "legacy description " + suffix)
+            .query(Long.class)
+            .single();
+    long questionId =
+        jdbc.sql("insert into question_presets(question_text) values (?) returning id")
+            .param("legacy question " + suffix)
+            .query(Long.class)
+            .single();
+    for (int position = 0; position < 4; position++) {
+      jdbc.sql("insert into question_preset_choices(question_preset_id, choice_text) values (?, ?)")
+          .params(questionId, "legacy preset choice " + suffix + position)
+          .update();
+    }
+    long roomId =
+        jdbc.sql(
+                """
+                insert into rooms(host_user_id, selected_reward_preset_id, status, created_at, opened_at, closes_at)
+                values (?, ?, 'CLOSED', now(), now() - interval '24 hours', now()) returning id
+                """)
+            .params(userId, rewardId)
+            .query(Long.class)
+            .single();
+    long gameId =
+        jdbc.sql(
+                """
+                insert into games(room_id, question_preset_id, question_text_snapshot, created_at)
+                values (?, ?, ?, now()) returning id
+                """)
+            .params(roomId, questionId, "legacy question " + suffix)
+            .query(Long.class)
+            .single();
+    long correctChoice = 0;
+    for (int position = 0; position < 4; position++) {
+      long choiceId =
+          jdbc.sql(
+                  "insert into choices(game_id, position, text_snapshot) values (?, ?, ?) returning id")
+              .params(gameId, position, "legacy choice " + suffix + position)
+              .query(Long.class)
+              .single();
+      if (position == 0) correctChoice = choiceId;
+    }
+    jdbc.sql("update games set correct_choice_id = ? where id = ?")
+        .params(correctChoice, gameId)
+        .update();
+    return gameId;
   }
 }

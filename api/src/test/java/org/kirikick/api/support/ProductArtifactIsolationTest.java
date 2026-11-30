@@ -56,6 +56,8 @@ class ProductArtifactIsolationTest {
                 "publication/repository/model/PublicationClaim.class",
                 "publication/repository/model/PublicationReplay.class",
                 "publication/repository/model/PublicationReservation.class",
+                "publication/repository/model/PublicationSweepCandidate.class",
+                "publication/repository/model/PublicationSweepLock.class",
                 "publication/service/AddKickToRoomService.class",
                 "publication/service/OpenRoomService.class",
                 "publication/service/PublicationResult.class",
@@ -114,6 +116,7 @@ class ProductArtifactIsolationTest {
                 "V5__add_publication_claim_identity.sql",
                 "V6__seed_mvp_presets.sql",
                 "V7__create_room_memberships.sql");
+                "V7__index_publication_idempotency_sweep_candidates.sql");
       }
     }
   }

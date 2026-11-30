@@ -162,11 +162,18 @@ final class PublicationPhase1Postgres implements AutoCloseable {
   void inMigratedSchema(
       String trial, BiConsumer<AssertableApplicationContext, HikariDataSource> test)
       throws SQLException {
+    inMigratedSchema(trial, "5", test);
+  }
+
+  void inMigratedSchema(
+      String trial, String target, BiConsumer<AssertableApplicationContext, HikariDataSource> test)
+      throws SQLException {
     String schema = newSchema();
     try (var pool = openSchema(schema)) {
       Throwable testFailure = null;
       try {
-        assertThat(flyway(pool, schema, "5").migrate().migrationsExecuted).isEqualTo(5);
+        assertThat(flyway(pool, schema, target).migrate().migrationsExecuted)
+            .isEqualTo(Integer.parseInt(target));
         jpa(pool)
             .run(context -> {
               assertThat(context).hasNotFailed();
