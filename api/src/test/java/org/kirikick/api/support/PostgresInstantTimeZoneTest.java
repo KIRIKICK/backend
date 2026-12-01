@@ -15,6 +15,7 @@ import org.kirikick.api.game.domain.Game;
 import org.kirikick.api.question.domain.QuestionPreset;
 import org.kirikick.api.reward.domain.RewardPreset;
 import org.kirikick.api.room.domain.Room;
+import org.kirikick.api.roommembership.domain.RoomMembership;
 import org.kirikick.api.user.domain.User;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.domain.EntityScan;
@@ -31,6 +32,7 @@ import org.springframework.test.context.DynamicPropertySource;
       SignupApplication.class,
       User.class,
       Room.class,
+      RoomMembership.class,
       Game.class,
       QuestionPreset.class,
       RewardPreset.class

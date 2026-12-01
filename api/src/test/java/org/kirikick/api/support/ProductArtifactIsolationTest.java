@@ -18,7 +18,7 @@ class ProductArtifactIsolationTest {
     Path mainClasses = mainClasses();
     Path api = Path.of("org/kirikick/api");
     List<Path> publicationPackages =
-        List.of("game", "publication", "question", "reward", "room").stream()
+        List.of("game", "publication", "question", "reward", "room", "roommembership").stream()
             .map(api::resolve)
             .toList();
     List<Path> approved =
@@ -77,7 +77,11 @@ class ProductArtifactIsolationTest {
                 "room/domain/exception/RoomErrorCode.class",
                 "room/repository/RoomRepository.class",
                 "room/repository/projection/PublicationState.class",
-                "room/repository/projection/RoomState.class")
+                "room/repository/projection/RoomState.class",
+                "roommembership/domain/RoomMembership.class",
+                "roommembership/domain/QRoomMembership.class",
+                "roommembership/domain/RoomMembershipStatus.class",
+                "roommembership/repository/RoomMembershipRepository.class")
             .stream()
             .map(api::resolve)
             .toList();
@@ -95,7 +99,7 @@ class ProductArtifactIsolationTest {
   }
 
   @Test
-  @DisplayName("기본 Flyway 위치에는 제품 V1~V6만 있고 스파이크 마이그레이션은 없다")
+  @DisplayName("기본 Flyway 위치에는 제품 V1~V7만 있고 스파이크 마이그레이션은 없다")
   void defaultMigrationLocationContainsOnlyProductMigrations() throws Exception {
     var locations = ApiApplication.class.getClassLoader().getResources("db/migration");
     assertThat(locations.hasMoreElements()).isTrue();
@@ -108,7 +112,8 @@ class ProductArtifactIsolationTest {
                 "V3__create_question_room_game_core.sql",
                 "V4__create_publication_idempotency.sql",
                 "V5__add_publication_claim_identity.sql",
-                "V6__seed_mvp_presets.sql");
+                "V6__seed_mvp_presets.sql",
+                "V7__create_room_memberships.sql");
       }
     }
   }
