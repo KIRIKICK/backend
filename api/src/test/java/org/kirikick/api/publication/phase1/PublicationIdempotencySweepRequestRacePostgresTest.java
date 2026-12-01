@@ -204,12 +204,21 @@ class PublicationIdempotencySweepRequestRacePostgresTest {
         });
   }
 
-  private static PublicationResult publish(
+  static PublicationResult publish(
       ApplicationContext context, Fixture fixture, PublicationInput input) {
+    return publish(
+        context, context.getBean(PublicationIdempotencyRepository.class), fixture, input);
+  }
+
+  static PublicationResult publish(
+      ApplicationContext context,
+      PublicationIdempotencyRepository records,
+      Fixture fixture,
+      PublicationInput input) {
     PublicationRequestKey key = new PublicationRequestKey(fixture.key());
     return input.kind() == PublicationKind.NK_CREATE
-        ? open(context).publish(fixture.userUuid(), key, input)
-        : add(context).add(fixture.userUuid(), key, input);
+        ? open(context, records).publish(fixture.userUuid(), key, input)
+        : add(context, records).add(fixture.userUuid(), key, input);
   }
 
   private static void expire(JdbcClient jdbc, Fixture fixture, PublicationResult result) {
@@ -292,14 +301,15 @@ class PublicationIdempotencySweepRequestRacePostgresTest {
     }
   }
 
-  private static OpenRoomService open(ApplicationContext context) {
+  private static OpenRoomService open(
+      ApplicationContext context, PublicationIdempotencyRepository records) {
     EntityManagerFactory factory = context.getBean(EntityManagerFactory.class);
     QuestionPresetChoiceRepository choices =
         new JpaRepositoryFactory(SharedEntityManagerCreator.createSharedEntityManager(factory))
             .getRepository(QuestionPresetChoiceRepository.class);
     return new OpenRoomService(
         context.getBean(PlatformTransactionManager.class),
-        context.getBean(PublicationIdempotencyRepository.class),
+        records,
         context.getBean(UserRepository.class),
         context.getBean(RoomRepository.class),
         context.getBean(GameRepository.class),
@@ -313,14 +323,15 @@ class PublicationIdempotencySweepRequestRacePostgresTest {
         new PublicationCommitObserver());
   }
 
-  private static AddKickToRoomService add(ApplicationContext context) {
+  private static AddKickToRoomService add(
+      ApplicationContext context, PublicationIdempotencyRepository records) {
     EntityManagerFactory factory = context.getBean(EntityManagerFactory.class);
     QuestionPresetChoiceRepository choices =
         new JpaRepositoryFactory(SharedEntityManagerCreator.createSharedEntityManager(factory))
             .getRepository(QuestionPresetChoiceRepository.class);
     return new AddKickToRoomService(
         context.getBean(PlatformTransactionManager.class),
-        context.getBean(PublicationIdempotencyRepository.class),
+        records,
         context.getBean(UserRepository.class),
         context.getBean(RoomRepository.class),
         context.getBean(GameRepository.class),
@@ -333,7 +344,7 @@ class PublicationIdempotencySweepRequestRacePostgresTest {
         new PublicationCommitObserver());
   }
 
-  private static Fixture fixture(JdbcClient jdbc, PublicationKind kind) {
+  static Fixture fixture(JdbcClient jdbc, PublicationKind kind) {
     UUID userUuid = UUID.randomUUID();
     long userId =
         jdbc.sql(
@@ -387,8 +398,7 @@ class PublicationIdempotencySweepRequestRacePostgresTest {
         .single();
   }
 
-  private static void prepareExpiredFixture(
-      JdbcClient jdbc, Fixture fixture, PublicationResult old) {
+  static void prepareExpiredFixture(JdbcClient jdbc, Fixture fixture, PublicationResult old) {
     expire(jdbc, fixture, old);
     if (fixture.oldInput().kind() == PublicationKind.NK_CREATE) {
       jdbc.sql(
@@ -452,7 +462,7 @@ class PublicationIdempotencySweepRequestRacePostgresTest {
 
   private record Graph(List<String> rooms, List<String> games, List<String> choices) {}
 
-  private record Fixture(
+  record Fixture(
       UUID userUuid,
       long userId,
       long roomId,

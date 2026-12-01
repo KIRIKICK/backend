@@ -43,12 +43,9 @@ public class PublicationIdempotencyRepository {
       long userId, PublicationRequestKey requestKey, PublicationInput input) {
     if (input.kind() != PublicationKind.NK_CREATE)
       throw new DomainException(PublicationErrorCode.INVALID_PUBLICATION_TARGET);
-    Optional<PublicationClaim> first = tryClaim(userId, requestKey, input);
-    if (first.isPresent()) return first.get();
-    PublicationIdempotencyRecord locked =
-        findForUpdate(userId, requestKey)
-            .orElseThrow(
-                () -> new DomainException(PublicationErrorCode.PUBLICATION_CLAIM_STATE_INVALID));
+    LockedReservation reservation = acquireClaimOrExisting(userId, requestKey, input);
+    if (reservation instanceof PublicationClaim claim) return claim;
+    PublicationIdempotencyRecord locked = readRecord((ExistingReservation) reservation);
     PublicationReplay original = restore(locked);
     Instant cutoff = clock.readCurrentTime();
     if (!cutoff.isBefore(locked.recordExpiresAt())) return replaceExpired(locked, input, cutoff);
@@ -62,11 +59,18 @@ public class PublicationIdempotencyRepository {
       long userId, PublicationRequestKey requestKey, PublicationInput input) {
     if (input.kind() != PublicationKind.NK_KICK_ADD)
       throw new DomainException(PublicationErrorCode.INVALID_PUBLICATION_TARGET);
-    Optional<PublicationClaim> first = tryClaim(userId, requestKey, input);
-    if (first.isPresent()) return first.get();
-    return findRawForUpdate(userId, requestKey)
-        .orElseThrow(
-            () -> new DomainException(PublicationErrorCode.PUBLICATION_CLAIM_STATE_INVALID));
+    return acquireClaimOrExisting(userId, requestKey, input);
+  }
+
+  private LockedReservation acquireClaimOrExisting(
+      long userId, PublicationRequestKey requestKey, PublicationInput input) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+      Optional<PublicationClaim> claim = tryClaim(userId, requestKey, input);
+      if (claim.isPresent()) return claim.get();
+      Optional<ExistingReservation> existing = findRawForUpdate(userId, requestKey);
+      if (existing.isPresent()) return existing.get();
+    }
+    throw new DomainException(PublicationErrorCode.PUBLICATION_CLAIM_STATE_INVALID);
   }
 
   /**

@@ -2,6 +2,11 @@ package org.kirikick.api.publication.phase1;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 import java.sql.SQLException;
 import java.time.Instant;
@@ -93,6 +98,7 @@ class NkKickAddRecordsPostgresTest {
               new BrokenRecord("missing-required", "{\"kind\":\"NK_KICK_ADD\"}", null, null),
               new BrokenRecord("incomplete", validInput, null, null));
       PublicationIdempotencyRepository repository = recordsAt(db);
+      PublicationIdempotencyRepository requestingRepository = spy(repository);
       for (BrokenRecord record : records) {
         db.sql(
                 """
@@ -112,7 +118,7 @@ class NkKickAddRecordsPostgresTest {
         assertThatThrownBy(() ->
                 tx.execute(status -> {
                   var raw =
-                      repository.reserveNkKickAdd(
+                      requestingRepository.reserveNkKickAdd(
                           fixture.user(),
                           new PublicationRequestKey(record.requestKey()),
                           fixture.input());
@@ -127,6 +133,8 @@ class NkKickAddRecordsPostgresTest {
                         .isEqualTo(PublicationErrorCode.UNREADABLE_PUBLICATION_RECORD));
         assertThat(rawRow(db, fixture.user(), record.requestKey())).isEqualTo(before);
       }
+      verify(requestingRepository, times(records.size()))
+          .tryClaim(anyLong(), any(PublicationRequestKey.class), any(PublicationInput.class));
       for (String infinity : List.of("infinity", "-infinity")) {
         Fixture infinityFixture = fixture(db);
         String key = "nonfinite-" + infinity;
@@ -147,7 +155,7 @@ class NkKickAddRecordsPostgresTest {
         assertThatThrownBy(() ->
                 tx.execute(status -> {
                   var raw =
-                      repository.reserveNkKickAdd(
+                      requestingRepository.reserveNkKickAdd(
                           infinityFixture.user(),
                           new PublicationRequestKey(key),
                           infinityFixture.input());
@@ -162,6 +170,8 @@ class NkKickAddRecordsPostgresTest {
                         .isEqualTo(PublicationErrorCode.UNREADABLE_PUBLICATION_RECORD));
         assertThat(rawRow(db, infinityFixture.user(), key)).isEqualTo(before);
       }
+      verify(requestingRepository, times(records.size() + 2))
+          .tryClaim(anyLong(), any(PublicationRequestKey.class), any(PublicationInput.class));
     });
   }
 
@@ -214,11 +224,12 @@ class NkKickAddRecordsPostgresTest {
                 .orElseThrow();
         records.completeClaim(claim, other.game(), EXPIRY);
       });
+      PublicationIdempotencyRepository conflictRequester = spy(records);
       assertThatThrownBy(() ->
               tx.execute(status -> {
                 ExistingReservation existing =
                     (ExistingReservation)
-                        records.reserveNkKickAdd(
+                        conflictRequester.reserveNkKickAdd(
                             other.user(), new PublicationRequestKey("command"), other.input());
                 return records.resolveNkKickAdd(existing, other.input(), EXPIRY.minusNanos(1_000));
               }))
@@ -227,6 +238,8 @@ class NkKickAddRecordsPostgresTest {
               error ->
                   assertThat(error.getErrorCode())
                       .isEqualTo(PublicationErrorCode.IDEMPOTENCY_KEY_CONFLICT));
+      verify(conflictRequester)
+          .tryClaim(other.user(), new PublicationRequestKey("command"), other.input());
     });
   }
 

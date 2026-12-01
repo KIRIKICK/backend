@@ -4,7 +4,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.BDDMockito.reset;
+import static org.mockito.BDDMockito.then;
 import static org.mockito.BDDMockito.willAnswer;
+import static org.mockito.BDDMockito.willThrow;
+import static org.mockito.Mockito.times;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -243,6 +246,9 @@ class AddKickHttpCommitPostgresTest {
     NkCreateHttpCommitProbe.Case initial =
         arm("F05", F05_KEY, pid -> WIRE.arm(pid, Fault.COMMIT_REPLY.loss));
     HttpResponse<String> response = post(fixture, F05_KEY);
+    then(records)
+        .should(times(1))
+        .reserveNkKickAdd(anyLong(), any(PublicationRequestKey.class), any(PublicationInput.class));
     List<NkCreateCommitWire.WireEvent> initialEvents = WIRE.events();
     recordEvidence("F05", F05_KEY, fixture, initial, initialEvents, response);
     String expiresAtBeforeReplay = auditRecordExpiresAt(F05_KEY);
@@ -256,6 +262,9 @@ class AddKickHttpCommitPostgresTest {
     NkCreateHttpCommitProbe.Case replayProbe =
         arm("F05_REPLAY", F05_KEY, pid -> WIRE.arm(pid, NkCreateCommitWire.Loss.NONE));
     HttpResponse<String> replay = post(fixture, F05_KEY);
+    then(records)
+        .should(times(2))
+        .reserveNkKickAdd(anyLong(), any(PublicationRequestKey.class), any(PublicationInput.class));
     Map<String, Object> afterReplay = auditSnapshot(F05_KEY, fixture, replayProbe);
     recordEvidence("F05_REPLAY", F05_KEY, fixture, replayProbe, WIRE.events(), replay);
     assertError(response, 503, "PUBLICATION_UNAVAILABLE");
@@ -276,6 +285,9 @@ class AddKickHttpCommitPostgresTest {
     NkCreateHttpCommitProbe.Case initial =
         arm("F09", F09_KEY, pid -> WIRE.arm(pid, Fault.COMMIT_REPLY.loss));
     HttpResponse<String> response = post(fixture, F09_KEY);
+    then(records)
+        .should(times(1))
+        .reserveNkKickAdd(anyLong(), any(PublicationRequestKey.class), any(PublicationInput.class));
     List<NkCreateCommitWire.WireEvent> initialEvents = WIRE.events();
     recordEvidence("F09", F09_KEY, fixture, initial, initialEvents, response);
     assertAbortedDatabase(F09_KEY, fixture, initial);
@@ -293,6 +305,27 @@ class AddKickHttpCommitPostgresTest {
         .extracting(NkCreateCommitWire.WireEvent::event)
         .contains("COMMIT_FORWARDED", "BACKEND_REPLY_WITHHELD");
     assertThat(auditCount(F09_KEY)).isZero();
+  }
+
+  @Test
+  @DisplayName("WORK: completeClaim 주입 실패는 선점 재시도 없이 내부 오류와 롤백을 남긴다")
+  void returnsInternalErrorWithoutReacquiringWhenCompleteClaimFails() throws Exception {
+    AddKickHttpFixture.Fixture fixture = fixture();
+    String key = UUID.randomUUID().toString();
+    PublicationIdempotencyRepository target = AopTestUtils.getTargetObject(records);
+    willThrow(new IllegalStateException("test-only completeClaim work failure"))
+        .given(target)
+        .completeClaim(any(), anyLong(), any());
+    NkCreateHttpCommitProbe.Case workFailure = arm("WORK_COMPLETE", key, ignored -> {});
+
+    HttpResponse<String> response = post(fixture, key);
+
+    assertAbortedDatabase(key, fixture, workFailure);
+    assertError(response, 500, "INTERNAL_ERROR");
+    assertThat(workFailure.commitEntered()).isFalse();
+    then(records)
+        .should(times(1))
+        .reserveNkKickAdd(anyLong(), any(PublicationRequestKey.class), any(PublicationInput.class));
   }
 
   @Test
