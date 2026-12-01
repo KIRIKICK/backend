@@ -205,7 +205,7 @@ class PublicationIdempotencySweepPostgresTest {
   void rollsBackTheFirstDeleteWhenLaterWorkFails() throws SQLException {
     POSTGRES.inMigratedSchema(
         "sweep-work-rollback",
-        "7",
+        "8",
         (context, pool) -> {
           JdbcClient db = JdbcClient.create(pool);
           TransactionTemplate tx =
@@ -272,7 +272,7 @@ class PublicationIdempotencySweepPostgresTest {
   void reportsPreCommitFailureAsUnconfirmedWhileTheRowRemains() throws SQLException {
     POSTGRES.inMigratedSchema(
         "sweep-pre-commit-failure",
-        "7",
+        "8",
         (context, pool) -> {
           JdbcClient direct = JdbcClient.create(pool);
           TransactionTemplate directTx =
@@ -318,7 +318,7 @@ class PublicationIdempotencySweepPostgresTest {
   void reportsCommitReplyLossWithoutClaimingACommittedDelete() throws SQLException {
     POSTGRES.inMigratedSchema(
         "sweep-commit-reply-loss",
-        "7",
+        "8",
         (context, pool) -> {
           JdbcClient direct = JdbcClient.create(pool);
           TransactionTemplate directTx =
@@ -365,7 +365,7 @@ class PublicationIdempotencySweepPostgresTest {
   void revisitsAnActuallyLockedRowInTheNextCycle() throws SQLException {
     POSTGRES.inMigratedSchema(
         "sweep-skip-locked",
-        "7",
+        "8",
         (context, pool) -> {
           JdbcClient db = JdbcClient.create(pool);
           TransactionTemplate tx =
@@ -504,7 +504,7 @@ class PublicationIdempotencySweepPostgresTest {
   void completesTheApprovedMixedCycleWithoutSkippingPrefetchedRows() throws SQLException {
     POSTGRES.inMigratedSchema(
         "sweep-mixed-cycle",
-        "7",
+        "8",
         (context, pool) -> {
           JdbcClient db = JdbcClient.create(pool);
           TransactionTemplate tx =
@@ -609,7 +609,7 @@ class PublicationIdempotencySweepPostgresTest {
   void twoSweepersOverlapAtTheActualRowLock() throws SQLException {
     POSTGRES.inMigratedSchema(
         "sweep-two-workers",
-        "7",
+        "8",
         (context, pool) -> {
           JdbcClient db = JdbcClient.create(pool);
           TransactionTemplate tx =
@@ -674,11 +674,11 @@ class PublicationIdempotencySweepPostgresTest {
   }
 
   @Test
-  @DisplayName("S8: representative candidate plan은 V7 finite index를 사용하고 isolated 재생성 비용을 기록한다")
+  @DisplayName("S8: representative candidate plan은 V8 finite index를 사용하고 isolated 재생성 비용을 기록한다")
   void observesCandidatePlanAndIsolatedIndexBuildCost() throws SQLException {
     POSTGRES.inMigratedSchema(
         "sweep-plan",
-        "7",
+        "8",
         (context, pool) -> {
           JdbcClient db = JdbcClient.create(pool);
           Fixture fixture = fixture(db, PublicationKind.NK_CREATE);
@@ -935,7 +935,7 @@ class PublicationIdempotencySweepPostgresTest {
   private static void inSchema(Scenario scenario) throws SQLException {
     POSTGRES.inMigratedSchema(
         "sweep",
-        "7",
+        "8",
         (context, pool) -> {
           JdbcClient db = JdbcClient.create(pool);
           TransactionTemplate tx =

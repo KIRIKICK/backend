@@ -159,8 +159,8 @@ class PublicationSchemaMigrationTest {
   }
 
   @Test
-  @DisplayName("V7: 기존 데이터를 보존하면서 유한 만료 기록용 부분 인덱스를 추가한다")
-  void migratesV5ThroughV6ToV7WithoutChangingExistingRows() throws SQLException {
+  @DisplayName("V8: V5~V7 이력과 기존 데이터를 보존하면서 유한 만료 기록용 부분 인덱스를 추가한다")
+  void migratesV5ThroughV8WithoutChangingExistingRows() throws SQLException {
     String schema = POSTGRES.newSchema();
     try (var pool = POSTGRES.openSchema(schema)) {
       JdbcClient jdbc = JdbcClient.create(pool);
@@ -207,10 +207,28 @@ class PublicationSchemaMigrationTest {
       Map<String, List<String>> v6Snapshot = domainSnapshot(jdbc);
       assertThat(PublicationPhase1Postgres.flyway(pool, schema, "7").migrate().migrationsExecuted)
           .isOne();
-      PublicationPhase1Postgres.flyway(pool, schema, "7").validate();
+      List<Map<String, Object>> v7History = history(jdbc);
+      jdbc.sql(
+              """
+              insert into room_memberships(room_id, user_id, status, created_at, updated_at)
+              select room_id, :userId, 'ACTIVE', now(), now() from games where id = :gameId
+              """)
+          .param("userId", userId)
+          .param("gameId", finiteGame)
+          .update();
+      List<Map<String, Object>> v7Memberships =
+          jdbc.sql("select * from room_memberships order by id").query().listOfRows();
+      assertThat(v7Memberships).hasSize(1);
+
+      assertThat(PublicationPhase1Postgres.flyway(pool, schema, "8").migrate().migrationsExecuted)
+          .isOne();
+      PublicationPhase1Postgres.flyway(pool, schema, "8").validate();
       assertThat(history(jdbc).subList(0, 5)).isEqualTo(v5History);
       assertThat(history(jdbc).subList(0, 6)).isEqualTo(v6History);
+      assertThat(history(jdbc).subList(0, 7)).isEqualTo(v7History);
       assertThat(domainSnapshot(jdbc)).isEqualTo(v6Snapshot);
+      assertThat(jdbc.sql("select * from room_memberships order by id").query().listOfRows())
+          .isEqualTo(v7Memberships);
       assertThat(
               jdbc.sql(
                       "select count(*) from publication_idempotency where user_id = :userId and request_key = 'v7-legacy-key'")
@@ -224,7 +242,7 @@ class PublicationSchemaMigrationTest {
           .isEqualTo(rewardCount);
       assertThat(history(jdbc))
           .extracting(row -> row.get("version"))
-          .containsExactly("1", "2", "3", "4", "5", "6", "7");
+          .containsExactly("1", "2", "3", "4", "5", "6", "7", "8");
       Map<String, Object> index =
           jdbc.sql(
                   """
@@ -249,17 +267,17 @@ class PublicationSchemaMigrationTest {
   }
 
   @Test
-  @DisplayName("V7: 빈 스키마는 V1부터 V7까지의 history와 finite index를 설치한다")
-  void migratesFreshSchemaThroughV7() throws SQLException {
+  @DisplayName("V8: 빈 스키마는 V1부터 V8까지의 history와 finite index를 설치한다")
+  void migratesFreshSchemaThroughV8() throws SQLException {
     String schema = POSTGRES.newSchema();
     try (var pool = POSTGRES.openSchema(schema)) {
       JdbcClient jdbc = JdbcClient.create(pool);
-      var flyway = PublicationPhase1Postgres.flyway(pool, schema, "7");
-      assertThat(flyway.migrate().migrationsExecuted).isEqualTo(7);
+      var flyway = PublicationPhase1Postgres.flyway(pool, schema, "8");
+      assertThat(flyway.migrate().migrationsExecuted).isEqualTo(8);
       flyway.validate();
       assertThat(history(jdbc))
           .extracting(row -> row.get("version"))
-          .containsExactly("1", "2", "3", "4", "5", "6", "7");
+          .containsExactly("1", "2", "3", "4", "5", "6", "7", "8");
       assertThat(
               jdbc.sql(
                       "select count(*) from pg_class where relnamespace = current_schema()::regnamespace and relname = 'idx_publication_idempotency_expired_complete_finite'")

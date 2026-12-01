@@ -180,7 +180,7 @@ Grace 설정과 무관하게 저장된 만료 시각과 기존 성공 복구 검
 - null cursor로 시작하고 COMMITTED의 nextCursor를 끝까지 잇는다. 다음 null-start 순회에서 잠금 해제 행을 재방문한다.
 - 실패·커밋 미확인 결과는 삭제 성공 0만 반환하며 다음 cursor나 잠정 집계가 없다. 입력 cursor로 재시도한다.
 - COMMIT_UNCONFIRMED는 실제 커밋·롤백 어느 쪽도 단정하지 않는다.
-- 기존 phase1 fixture 기본 migration target은 5다. 스위퍼 시험만 target 7을 명시한다.
+- 기존 phase1 fixture 기본 migration target은 5다. 스위퍼 시험만 target 8을 명시한다.
 
 ```sh
 ./gradlew :api:test --tests '*PublicationIdempotencySweep*Test' --tests '*PublicationSchemaMigrationTest' --tests '*MvpPresetSeedMigrationPostgresTest' --rerun-tasks --no-daemon

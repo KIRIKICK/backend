@@ -70,7 +70,7 @@ class PublicationIdempotencySweepRequestRacePostgresTest {
       throws Exception {
     POSTGRES.inMigratedSchema(
         "sweep-first-request-" + kind,
-        "7",
+        "8",
         (context, pool) -> {
           JdbcClient jdbc = context.getBean(JdbcClient.class);
           Fixture fixture = fixture(jdbc, kind);
@@ -127,7 +127,7 @@ class PublicationIdempotencySweepRequestRacePostgresTest {
   void requestFirstMakesThePrefetchedCandidateStale(PublicationKind kind) throws Exception {
     POSTGRES.inMigratedSchema(
         "request-first-sweep-" + kind,
-        "7",
+        "8",
         (context, pool) -> {
           JdbcClient jdbc = context.getBean(JdbcClient.class);
           Fixture fixture = fixture(jdbc, kind);
@@ -184,7 +184,7 @@ class PublicationIdempotencySweepRequestRacePostgresTest {
   void closedKickTargetStillRollsBackInTheRequestPath() throws Exception {
     POSTGRES.inMigratedSchema(
         "closed-kick-target",
-        "7",
+        "8",
         (context, pool) -> {
           JdbcClient jdbc = context.getBean(JdbcClient.class);
           Fixture fixture = fixture(jdbc, PublicationKind.NK_KICK_ADD);
