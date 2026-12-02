@@ -75,42 +75,49 @@ class PublicationIdempotencySweepOverlapPostgresTest {
                   context.getBean(DbTimeSource.class),
                   context.getBean(PlatformTransactionManager.class));
           try (ExecutorService workers = Executors.newFixedThreadPool(2)) {
-            long userId = fixture.userId();
-            String key = fixture.key();
-            Future<?> sweepResult = workers.submit(() -> sweep.sweep(1, 1, null));
-            await(records.sweepLockHeld);
-            int sweeperPid = records.sweepPid;
-            System.out.printf(
-                "overlap %s sweeper-pid=%d actual-sweep-lock-held%n", kind, sweeperPid);
+            try {
+              long userId = fixture.userId();
+              String key = fixture.key();
+              Future<PublicationSweepResult> sweepResult =
+                  workers.submit(() -> sweep.sweep(1, 1, null));
+              await(records.sweepLockHeld);
+              int sweeperPid = records.sweepPid;
+              System.out.printf(
+                  "overlap %s sweeper-pid=%d actual-sweep-lock-held%n", kind, sweeperPid);
 
-            Future<PublicationResult> request =
-                workers.submit(() ->
-                    PublicationIdempotencySweepRequestRacePostgresTest.publish(
-                        context, records, fixture, fixture.newInput()));
-            await(records.emptyClaim);
-            int requestPid = records.requestPids().getFirst();
-            assertThat(requestPid).isPositive();
-            System.out.printf(
-                "overlap %s request-pid=%d insert-do-nothing-empty%n", kind, requestPid);
+              Future<PublicationResult> request =
+                  workers.submit(() ->
+                      PublicationIdempotencySweepRequestRacePostgresTest.publish(
+                          context, records, fixture, fixture.newInput()));
+              await(records.emptyClaim);
+              int requestPid = records.requestPids().getFirst();
+              assertThat(requestPid).isPositive();
+              System.out.printf(
+                  "overlap %s request-pid=%d insert-do-nothing-empty%n", kind, requestPid);
 
-            records.releaseSweepDelete.countDown();
-            await(records.sweepDeleteIssued);
-            System.out.printf("overlap %s actual-sweep-delete-uncommitted%n", kind);
-            records.releaseAllRereads();
-            assertWaitsOn(jdbc, requestPid, sweeperPid);
-            records.releaseSweepCommit.countDown();
-            sweepResult.get(8, TimeUnit.SECONDS);
-            System.out.printf("overlap %s actual-sweep-commit%n", kind);
+              records.releaseSweepDelete.countDown();
+              await(records.sweepDeleteIssued);
+              System.out.printf("overlap %s actual-sweep-delete-uncommitted%n", kind);
+              records.releaseAllRereads();
+              assertWaitsOn(jdbc, requestPid, sweeperPid);
+              records.releaseSweepCommit.countDown();
+              assertThat(
+                      ((PublicationSweepCommitted) sweepResult.get(8, TimeUnit.SECONDS))
+                          .committedDeleted())
+                  .isOne();
+              System.out.printf("overlap %s actual-sweep-commit%n", kind);
 
-            // This is intentionally the post-fix assertion: current source fails with
-            // CLAIM_STATE_INVALID.
-            PublicationResult replacement = request.get(8, TimeUnit.SECONDS);
-            assertThat(replacement.created()).isTrue();
-            assertThat(currentGame(jdbc, userId, key)).isNotEqualTo(old.gameId());
+              // This is intentionally the post-fix assertion: current source fails with
+              // CLAIM_STATE_INVALID.
+              PublicationResult replacement = request.get(8, TimeUnit.SECONDS);
+              assertThat(replacement.created()).isTrue();
+              assertThat(currentGame(jdbc, userId, key)).isNotEqualTo(old.gameId());
+            } finally {
+              records.releaseAllRereads();
+              records.releaseSweepDelete.countDown();
+              records.releaseSweepCommit.countDown();
+            }
           } catch (Exception failure) {
-            records.releaseAllRereads();
-            records.releaseSweepDelete.countDown();
-            records.releaseSweepCommit.countDown();
             System.out.printf("overlap %s current-request-failure=%s%n", kind, failure);
             throw new AssertionError(
                 "overlap command=" + kind + " claimPids=" + records.requestPids(), failure);
@@ -143,26 +150,32 @@ class PublicationIdempotencySweepOverlapPostgresTest {
                   context.getBean(DbTimeSource.class),
                   context.getBean(PlatformTransactionManager.class));
           try (ExecutorService workers = Executors.newFixedThreadPool(2)) {
-            Future<?> sweepResult = workers.submit(() -> sweep.sweep(1, 1, null));
-            await(records.sweepLockHeld);
-            Future<PublicationResult> request =
-                workers.submit(() ->
-                    PublicationIdempotencySweepRequestRacePostgresTest.publish(
-                        context, records, fixture, fixture.newInput()));
-            await(records.emptyClaim);
-            records.releaseSweepDelete.countDown();
-            await(records.sweepDeleteIssued);
-            records.releaseAllRereads();
-            records.releaseSweepCommit.countDown();
-            sweepResult.get(8, TimeUnit.SECONDS);
-            PublicationResult replacement = request.get(8, TimeUnit.SECONDS);
-            assertThat(replacement.created()).isTrue();
-            assertThat(currentGame(jdbc, fixture.userId(), fixture.key()))
-                .isNotEqualTo(old.gameId());
+            try {
+              Future<PublicationSweepResult> sweepResult =
+                  workers.submit(() -> sweep.sweep(1, 1, null));
+              await(records.sweepLockHeld);
+              Future<PublicationResult> request =
+                  workers.submit(() ->
+                      PublicationIdempotencySweepRequestRacePostgresTest.publish(
+                          context, records, fixture, fixture.newInput()));
+              await(records.emptyClaim);
+              records.releaseSweepDelete.countDown();
+              await(records.sweepDeleteIssued);
+              records.releaseAllRereads();
+              assertWaitsOn(jdbc, records.requestPids().getFirst(), records.sweepPid);
+              records.releaseSweepCommit.countDown();
+              assertThat(sweepResult.get(8, TimeUnit.SECONDS))
+                  .isInstanceOf(PublicationSweepFailed.class);
+              PublicationResult replacement = request.get(8, TimeUnit.SECONDS);
+              assertThat(replacement.created()).isTrue();
+              assertThat(currentGame(jdbc, fixture.userId(), fixture.key()))
+                  .isNotEqualTo(old.gameId());
+            } finally {
+              records.releaseAllRereads();
+              records.releaseSweepDelete.countDown();
+              records.releaseSweepCommit.countDown();
+            }
           } catch (Exception failure) {
-            records.releaseAllRereads();
-            records.releaseSweepDelete.countDown();
-            records.releaseSweepCommit.countDown();
             throw new AssertionError("rollback overlap command=" + kind, failure);
           }
         });
@@ -194,46 +207,53 @@ class PublicationIdempotencySweepOverlapPostgresTest {
                   context.getBean(DbTimeSource.class),
                   context.getBean(PlatformTransactionManager.class));
           try (ExecutorService workers = Executors.newFixedThreadPool(3)) {
-            Future<?> sweepResult = workers.submit(() -> sweep.sweep(1, 1, null));
-            await(records.sweepLockHeld);
-            Future<PublicationResult> first =
-                workers.submit(() ->
-                    PublicationIdempotencySweepRequestRacePostgresTest.publish(
-                        context, records, fixture, fixture.newInput()));
-            Future<PublicationResult> second =
-                workers.submit(() ->
-                    PublicationIdempotencySweepRequestRacePostgresTest.publish(
-                        context, records, fixture, fixture.newInput()));
-            await(records.emptyClaim);
-            records.releaseSweepDelete.countDown();
-            await(records.sweepDeleteIssued);
-            List<Integer> requestPids = records.requestPids();
-            assertThat(requestPids).hasSize(2).doesNotHaveDuplicates();
-            records.releaseReread(0);
-            int firstWaitingPid = awaitOneWaitsOn(jdbc, requestPids, records.sweepPid);
-            records.releaseReread(1);
-            requestPids.stream()
-                .filter(requestPid -> requestPid != firstWaitingPid)
-                .forEach(requestPid ->
-                    assertRereadWaitsBeforeSweepCommit(
-                        jdbc, requestPid, records.sweepPid, firstWaitingPid));
-            records.releaseSweepCommit.countDown();
-            awaitFuture(sweepResult);
-            assertThat(awaitFuture(first).created() || awaitFuture(second).created()).isTrue();
-            assertThat(
-                    jdbc.sql(
-                            "select count(*) from publication_idempotency where user_id=:userId and request_key=:key")
-                        .param("userId", fixture.userId())
-                        .param("key", fixture.key())
-                        .query(Long.class)
-                        .single())
-                .isOne();
-            assertThat(jdbc.sql("select count(*) from games").query(Long.class).single())
-                .isEqualTo(gamesBefore + 1);
-          } finally {
-            records.releaseAllRereads();
-            records.releaseSweepDelete.countDown();
-            records.releaseSweepCommit.countDown();
+            try {
+              Future<PublicationSweepResult> sweepResult =
+                  workers.submit(() -> sweep.sweep(1, 1, null));
+              await(records.sweepLockHeld);
+              Future<PublicationResult> first =
+                  workers.submit(() ->
+                      PublicationIdempotencySweepRequestRacePostgresTest.publish(
+                          context, records, fixture, fixture.newInput()));
+              Future<PublicationResult> second =
+                  workers.submit(() ->
+                      PublicationIdempotencySweepRequestRacePostgresTest.publish(
+                          context, records, fixture, fixture.newInput()));
+              await(records.emptyClaim);
+              records.releaseSweepDelete.countDown();
+              await(records.sweepDeleteIssued);
+              List<Integer> requestPids = records.requestPids();
+              assertThat(requestPids).hasSize(2).doesNotHaveDuplicates();
+              records.releaseReread(0);
+              int firstWaitingPid = awaitOneWaitsOn(jdbc, requestPids, records.sweepPid);
+              records.releaseReread(1);
+              requestPids.stream()
+                  .filter(requestPid -> requestPid != firstWaitingPid)
+                  .forEach(requestPid ->
+                      assertRereadWaitsBeforeSweepCommit(
+                          jdbc, requestPid, records.sweepPid, firstWaitingPid));
+              records.releaseSweepCommit.countDown();
+              assertThat(((PublicationSweepCommitted) awaitFuture(sweepResult)).committedDeleted())
+                  .isOne();
+              PublicationResult firstResult = awaitFuture(first);
+              PublicationResult secondResult = awaitFuture(second);
+              assertThat(firstResult.created()).isNotEqualTo(secondResult.created());
+              assertThat(firstResult.gameId()).isEqualTo(secondResult.gameId());
+              assertThat(
+                      jdbc.sql(
+                              "select count(*) from publication_idempotency where user_id=:userId and request_key=:key")
+                          .param("userId", fixture.userId())
+                          .param("key", fixture.key())
+                          .query(Long.class)
+                          .single())
+                  .isOne();
+              assertThat(jdbc.sql("select count(*) from games").query(Long.class).single())
+                  .isEqualTo(gamesBefore + 1);
+            } finally {
+              records.releaseAllRereads();
+              records.releaseSweepDelete.countDown();
+              records.releaseSweepCommit.countDown();
+            }
           }
         });
   }
@@ -277,43 +297,48 @@ class PublicationIdempotencySweepOverlapPostgresTest {
                   context.getBean(DbTimeSource.class),
                   context.getBean(PlatformTransactionManager.class));
           try (ExecutorService workers = Executors.newFixedThreadPool(2)) {
-            Future<PublicationSweepResult> sweepResult =
-                workers.submit(() -> sweep.sweep(1, 1, null));
-            await(records.deleteIssued);
-            Future<PublicationResult> request =
-                workers.submit(() ->
-                    PublicationIdempotencySweepRequestRacePostgresTest.publish(
-                        context, records, fixture, fixture.newInput()));
-            await(records.requestInsertEntered);
-            assertInsertWaitsOn(jdbc, records.requestPid, records.sweepPid);
-            records.releaseCompletion.countDown();
-            PublicationSweepResult sweepOutcome = awaitFuture(sweepResult);
-            assertThat(sweepOutcome)
-                .isInstanceOf(
-                    rollback ? PublicationSweepFailed.class : PublicationSweepCommitted.class);
-            PublicationResult replacement = awaitFuture(request);
-            assertThat(replacement.created()).isTrue();
-            assertThat(currentGame(jdbc, fixture.userId(), fixture.key()))
-                .isNotEqualTo(old.gameId());
-            assertCurrentGenerationExpiryMatchesPolicy(jdbc, fixture.userId(), fixture.key());
-            assertThat(
-                    jdbc.sql(
-                            "select count(*) from publication_idempotency where user_id = :userId and request_key = :key")
-                        .param("userId", fixture.userId())
-                        .param("key", fixture.key())
-                        .query(Long.class)
-                        .single())
-                .isOne();
-            assertThat(
-                    jdbc.sql("select count(*) from games where id = :oldGameId")
-                        .param("oldGameId", old.gameId())
-                        .query(Long.class)
-                        .single())
-                .isOne();
-            assertThat(jdbc.sql("select count(*) from games").query(Long.class).single())
-                .isEqualTo(gamesBefore + 1);
-          } finally {
-            records.releaseCompletion.countDown();
+            try {
+              Future<PublicationSweepResult> sweepResult =
+                  workers.submit(() -> sweep.sweep(1, 1, null));
+              await(records.deleteIssued);
+              Future<PublicationResult> request =
+                  workers.submit(() ->
+                      PublicationIdempotencySweepRequestRacePostgresTest.publish(
+                          context, records, fixture, fixture.newInput()));
+              await(records.requestInsertEntered);
+              assertInsertWaitsOn(jdbc, records.requestPid, records.sweepPid);
+              records.releaseCompletion.countDown();
+              PublicationSweepResult sweepOutcome = awaitFuture(sweepResult);
+              assertThat(sweepOutcome)
+                  .isInstanceOf(
+                      rollback ? PublicationSweepFailed.class : PublicationSweepCommitted.class);
+              if (!rollback) {
+                assertThat(((PublicationSweepCommitted) sweepOutcome).committedDeleted()).isOne();
+              }
+              PublicationResult replacement = awaitFuture(request);
+              assertThat(replacement.created()).isTrue();
+              assertThat(currentGame(jdbc, fixture.userId(), fixture.key()))
+                  .isNotEqualTo(old.gameId());
+              assertCurrentGenerationExpiryMatchesPolicy(jdbc, fixture.userId(), fixture.key());
+              assertThat(
+                      jdbc.sql(
+                              "select count(*) from publication_idempotency where user_id = :userId and request_key = :key")
+                          .param("userId", fixture.userId())
+                          .param("key", fixture.key())
+                          .query(Long.class)
+                          .single())
+                  .isOne();
+              assertThat(
+                      jdbc.sql("select count(*) from games where id = :oldGameId")
+                          .param("oldGameId", old.gameId())
+                          .query(Long.class)
+                          .single())
+                  .isOne();
+              assertThat(jdbc.sql("select count(*) from games").query(Long.class).single())
+                  .isEqualTo(gamesBefore + 1);
+            } finally {
+              records.releaseCompletion.countDown();
+            }
           }
         });
   }
@@ -355,8 +380,10 @@ class PublicationIdempotencySweepOverlapPostgresTest {
                 .query((row, rowNum) ->
                     row.getString(1) + ":" + row.getString(2) + ":" + row.getString(3))
                 .single();
-        assertThat(details.toLowerCase())
-            .contains("lock:transactionid", "insert into publication_idempotency");
+        if (!details.toLowerCase().contains("lock:transactionid")
+            || !details.toLowerCase().contains("insert into publication_idempotency")) {
+          continue;
+        }
         System.out.printf(
             "delete-first request-pid=%d sweeper-pid=%d request-xid=%s sweeper-xid=%s wait=%s%n",
             requestPid, sweeperPid, jdbcXid(jdbc, requestPid), jdbcXid(jdbc, sweeperPid), details);
@@ -397,17 +424,6 @@ class PublicationIdempotencySweepOverlapPostgresTest {
       JdbcClient jdbc, int requestPid, int sweeperPid, int earlierRequestPid) {
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(7);
     while (System.nanoTime() < deadline) {
-      String details =
-          jdbc.sql(
-                  """
-                  select coalesce(wait_event_type, ''), coalesce(wait_event, ''), query
-                  from pg_stat_activity
-                  where pid = :pid
-                  """)
-              .param("pid", requestPid)
-              .query((row, rowNum) ->
-                  row.getString(1) + ":" + row.getString(2) + ":" + row.getString(3))
-              .single();
       Boolean blockedBySweepOrFirstReread =
           jdbc.sql(
                   """
@@ -420,7 +436,21 @@ class PublicationIdempotencySweepOverlapPostgresTest {
               .query(Boolean.class)
               .single();
       if (Boolean.TRUE.equals(blockedBySweepOrFirstReread)) {
-        assertThat(details.toLowerCase()).contains("lock:", "for update");
+        String details =
+            jdbc.sql(
+                    """
+                    select coalesce(wait_event_type, ''), coalesce(wait_event, ''), query
+                    from pg_stat_activity
+                    where pid = :pid
+                    """)
+                .param("pid", requestPid)
+                .query((row, rowNum) ->
+                    row.getString(1) + ":" + row.getString(2) + ":" + row.getString(3))
+                .single();
+        if (!details.toLowerCase().contains("lock:")
+            || !details.toLowerCase().contains("for update")) {
+          continue;
+        }
         System.out.printf(
             "overlap second-reread-pid=%d second-xid=%s sweep-pid=%d sweep-xid=%s first-reread-pid=%d first-xid=%s wait=%s%n",
             requestPid,
@@ -455,6 +485,10 @@ class PublicationIdempotencySweepOverlapPostgresTest {
                 .query((row, rowNum) ->
                     row.getString(1) + ":" + row.getString(2) + ":" + row.getString(3))
                 .single();
+        if (!details.toLowerCase().contains("lock:")
+            || !details.toLowerCase().contains("for update")) {
+          continue;
+        }
         System.out.printf(
             "overlap request-pid=%d request-xid=%s blocked-by=%d sweep-xid=%s wait=%s%n",
             requestPid, jdbcXid(jdbc, requestPid), sweeperPid, jdbcXid(jdbc, sweeperPid), details);
@@ -558,6 +592,7 @@ class PublicationIdempotencySweepOverlapPostgresTest {
     @Override
     public int deleteForSweep(PublicationSweepCandidate candidate) {
       int deleted = super.deleteForSweep(candidate);
+      assertThat(deleted).isOne();
       sweepDeleteIssued.countDown();
       await(releaseSweepCommit);
       if (rollbackAfterDelete) throw new IllegalStateException("test-only sweep rollback");
@@ -619,6 +654,7 @@ class PublicationIdempotencySweepOverlapPostgresTest {
     @Override
     public int deleteForSweep(PublicationSweepCandidate candidate) {
       int deleted = super.deleteForSweep(candidate);
+      assertThat(deleted).isOne();
       deleteIssued.countDown();
       await(releaseCompletion);
       if (rollbackAfterDelete) throw new IllegalStateException("test-only sweep rollback");

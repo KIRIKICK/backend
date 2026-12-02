@@ -2,17 +2,23 @@ package org.kirikick.api.publication.phase1;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.BDDMockito.given;
 import static org.mockito.BDDMockito.then;
 import static org.mockito.BDDMockito.willAnswer;
+import static org.mockito.BDDMockito.willThrow;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 
 import com.zaxxer.hikari.HikariDataSource;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.time.OffsetDateTime;
@@ -46,6 +52,7 @@ import org.kirikick.api.publication.service.model.PublicationSweepCommitted;
 import org.kirikick.api.publication.service.model.PublicationSweepFailed;
 import org.kirikick.api.publication.service.model.PublicationSweepStage;
 import org.kirikick.api.publication.service.model.PublicationSweepStatus;
+import org.mockito.ArgumentCaptor;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.test.util.AopTestUtils;
@@ -227,6 +234,7 @@ class PublicationIdempotencySweepPostgresTest {
                     isolation.set(
                         db.sql("show transaction_isolation").query(String.class).single());
                     if (afterFirstLock.getAndSet(true)) {
+                      assertThat(rowCount(db, first)).isZero();
                       xid.set(
                           db.sql("select pg_current_xact_id()::text").query(String.class).single());
                       db.sql("select 1 / 0").query(Integer.class).single();
@@ -382,19 +390,14 @@ class PublicationIdempotencySweepPostgresTest {
           complete(tx, records, locked, Instant.parse("2000-01-01T00:00:00Z"));
           complete(tx, records, available, Instant.parse("2000-01-01T00:00:01Z"));
 
-          Connection holder = lock(pool, locked);
-          try {
+          try (Connection holder = lock(pool, locked)) {
             var first = (PublicationSweepCommitted) sweeper.sweep(2, 2, null);
             assertThat(first.stats().unacquiredOrMissing()).isOne();
             assertThat(first.committedDeleted()).isOne();
             assertThat(rowCount(db, locked)).isOne();
             assertThat(rowCount(db, available)).isZero();
-          } finally {
-            try {
-              holder.close();
-            } catch (SQLException failure) {
-              throw new IllegalStateException(failure);
-            }
+          } catch (SQLException failure) {
+            throw new IllegalStateException(failure);
           }
           var second = (PublicationSweepCommitted) sweeper.sweep(2, 2, null);
           assertThat(second.committedDeleted()).isOne();
@@ -555,16 +558,11 @@ class PublicationIdempotencySweepPostgresTest {
               new PublicationIdempotencySweepService(
                   records, clock, context.getBean(PlatformTransactionManager.class));
           var graphBefore = graph(db);
-          Connection holder = lock(pool, locked);
           PublicationSweepCommitted first;
-          try {
+          try (Connection holder = lock(pool, locked)) {
             first = (PublicationSweepCommitted) sweeper.sweep(5, 1, null);
-          } finally {
-            try {
-              holder.close();
-            } catch (SQLException failure) {
-              throw new IllegalStateException(failure);
-            }
+          } catch (SQLException failure) {
+            throw new IllegalStateException(failure);
           }
           assertThat(first.stats().unreadableOrInconsistent()).isOne();
           assertThat(first.stats().unacquiredOrMissing()).isOne();
@@ -651,6 +649,7 @@ class PublicationIdempotencySweepPostgresTest {
                   bRecords, clock, context.getBean(PlatformTransactionManager.class));
           var aFuture =
               CompletableFuture.supplyAsync(() -> (PublicationSweepCommitted) a.sweep(1, 1, null));
+          Throwable bFailure = null;
           try {
             assertThat(locked.await(20, TimeUnit.SECONDS)).isTrue();
             var bResult = (PublicationSweepCommitted) b.sweep(1, 1, null);
@@ -659,14 +658,23 @@ class PublicationIdempotencySweepPostgresTest {
             assertThat(bResult.committedDeleted()).isZero();
           } catch (InterruptedException failure) {
             Thread.currentThread().interrupt();
-            throw new IllegalStateException(failure);
+            var interrupted = new IllegalStateException(failure);
+            bFailure = interrupted;
+            throw interrupted;
+          } catch (RuntimeException | Error failure) {
+            bFailure = failure;
+            throw failure;
           } finally {
             releaseA.countDown();
-          }
-          try {
-            assertThat(aFuture.get(20, TimeUnit.SECONDS).committedDeleted()).isOne();
-          } catch (Exception failure) {
-            throw new IllegalStateException(failure);
+            try {
+              assertThat(aFuture.orTimeout(20, TimeUnit.SECONDS).join().committedDeleted()).isOne();
+            } catch (RuntimeException | Error failure) {
+              if (bFailure != null) {
+                bFailure.addSuppressed(failure);
+              } else {
+                throw failure;
+              }
+            }
           }
           assertThat(rowCount(db, fixture)).isZero();
           assertThat(((PublicationSweepCommitted) b.sweep(1, 1, null)).committedDeleted()).isZero();
@@ -726,20 +734,15 @@ class PublicationIdempotencySweepPostgresTest {
           var sweeper =
               new PublicationIdempotencySweepService(
                   records, clock, context.getBean(PlatformTransactionManager.class));
-          Connection holder = lock(pool, locked);
-          try {
+          try (Connection holder = lock(pool, locked)) {
             var batch = (PublicationSweepCommitted) sweeper.sweep(100, 1, null);
             assertThat(batch.stats().selected()).isBetween(2, 100);
             assertThat(batch.stats().inspected()).isLessThanOrEqualTo(batch.stats().selected());
             assertThat(batch.stats().unacquiredOrMissing()).isOne();
             assertThat(batch.committedDeleted()).isOne();
             assertThat(batch.nextCursor()).isNotNull();
-          } finally {
-            try {
-              holder.close();
-            } catch (SQLException failure) {
-              throw new IllegalStateException(failure);
-            }
+          } catch (SQLException failure) {
+            throw new IllegalStateException(failure);
           }
           assertThat(rowCount(db, locked)).isOne();
           assertThat(rowCount(db, available)).isZero();
@@ -757,25 +760,19 @@ class PublicationIdempotencySweepPostgresTest {
                       .single())
               .isEqualTo(20_000);
           db.sql("analyze publication_idempotency").update();
+          Instant cutoff = Instant.now();
+          Instant afterExpiry = Instant.parse("1970-01-01T00:00:00Z");
+          JdbcClient planDb = spy(db);
+          new PublicationIdempotencyRepository(planDb, clock)
+              .findSweepCandidates(cutoff, afterExpiry, 0L, locked.requestKey(), 100);
+          var candidateSql = ArgumentCaptor.forClass(String.class);
+          then(planDb).should().sql(candidateSql.capture());
           String plan =
-              db.sql(
-                      """
-                      explain (analyze, buffers, format json)
-                      select record_expires_at, user_id, request_key, claim_id, game_id
-                      from publication_idempotency
-                      where game_id is not null
-                        and record_expires_at is not null
-                        and isfinite(record_expires_at)
-                        and record_expires_at <= :cutoff
-                        and (record_expires_at, user_id, request_key) > (:afterExpiry, :afterUserId, :afterKey)
-                      order by record_expires_at, user_id, request_key
-                      limit :limit
-                      """)
-                  .param("cutoff", Instant.now().atOffset(ZoneOffset.UTC))
-                  .param(
-                      "afterExpiry", Instant.parse("1970-01-01T00:00:00Z").atOffset(ZoneOffset.UTC))
+              db.sql("explain (analyze, buffers, format json) " + candidateSql.getValue())
+                  .param("cutoff", cutoff.atOffset(ZoneOffset.UTC))
+                  .param("afterExpiry", afterExpiry.atOffset(ZoneOffset.UTC))
                   .param("afterUserId", 0L)
-                  .param("afterKey", "")
+                  .param("afterKey", locked.requestKey().value())
                   .param("limit", 100)
                   .query(String.class)
                   .single();
@@ -1123,18 +1120,63 @@ class PublicationIdempotencySweepPostgresTest {
     }
   }
 
+  @ParameterizedTest(name = "{0}")
+  @CsvSource({"setup", "query", "missing"})
+  @DisplayName("잠금 설정·조회·단언 실패는 연결을 닫고 종료 오류보다 최초 실패를 보존한다")
+  void closesUntransferredLockConnectionWithoutMaskingFailure(String failurePoint)
+      throws SQLException {
+    HikariDataSource pool = mock(HikariDataSource.class);
+    Connection connection = mock(Connection.class);
+    PreparedStatement statement = mock(PreparedStatement.class);
+    ResultSet result = mock(ResultSet.class);
+    Fixture fixture = new Fixture(1, 2, 3, null, new PublicationRequestKey("lock-owner"));
+    SQLException sqlFailure = new SQLException("test-only lock failure");
+    SQLException closeFailure = new SQLException("test-only close failure");
+    given(pool.getConnection()).willReturn(connection);
+    given(connection.prepareStatement(any(String.class))).willReturn(statement);
+    given(statement.executeQuery()).willReturn(result);
+    willThrow(closeFailure).given(connection).close();
+    if (failurePoint.equals("setup")) {
+      willThrow(sqlFailure).given(connection).setAutoCommit(false);
+    } else if (failurePoint.equals("query")) {
+      given(statement.executeQuery()).willThrow(sqlFailure);
+    }
+
+    Throwable failure = catchThrowable(() -> lock(pool, fixture));
+
+    if (failurePoint.equals("missing")) {
+      assertThat(failure).isInstanceOf(AssertionError.class);
+    } else {
+      assertThat(failure).isInstanceOf(IllegalStateException.class).hasCause(sqlFailure);
+      failure = failure.getCause();
+    }
+    assertThat(failure.getSuppressed()).containsExactly(closeFailure);
+    then(connection).should().close();
+  }
+
   private static Connection lock(HikariDataSource pool, Fixture fixture) {
     try {
       Connection connection = pool.getConnection();
-      connection.setAutoCommit(false);
-      try (var statement =
-          connection.prepareStatement(
-              "select 1 from publication_idempotency where user_id = ? and request_key = ? for update")) {
-        statement.setLong(1, fixture.userId());
-        statement.setString(2, fixture.requestKey().value());
-        assertThat(statement.executeQuery().next()).isTrue();
+      try {
+        connection.setAutoCommit(false);
+        try (var statement =
+            connection.prepareStatement(
+                "select 1 from publication_idempotency where user_id = ? and request_key = ? for update")) {
+          statement.setLong(1, fixture.userId());
+          statement.setString(2, fixture.requestKey().value());
+          try (var result = statement.executeQuery()) {
+            assertThat(result.next()).isTrue();
+          }
+        }
+        return connection;
+      } catch (SQLException | RuntimeException | Error failure) {
+        try {
+          connection.close();
+        } catch (SQLException | RuntimeException | Error closeFailure) {
+          failure.addSuppressed(closeFailure);
+        }
+        throw failure;
       }
-      return connection;
     } catch (SQLException failure) {
       throw new IllegalStateException(failure);
     }
