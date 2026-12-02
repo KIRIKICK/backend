@@ -56,10 +56,24 @@ class ProductArtifactIsolationTest {
                 "publication/repository/model/PublicationClaim.class",
                 "publication/repository/model/PublicationReplay.class",
                 "publication/repository/model/PublicationReservation.class",
+                "publication/repository/model/PublicationSweepCandidate.class",
+                "publication/repository/model/PublicationSweepLock.class",
                 "publication/service/AddKickToRoomService.class",
                 "publication/service/OpenRoomService.class",
                 "publication/service/PublicationResult.class",
+                "publication/service/PublicationIdempotencySweepService.class",
+                "publication/service/model/PublicationSweepCursor.class",
+                "publication/service/model/PublicationSweepStatus.class",
+                "publication/service/model/PublicationSweepStage.class",
+                "publication/service/model/PublicationSweepResult.class",
+                "publication/service/model/PublicationSweepCommitted.class",
+                "publication/service/model/PublicationSweepStats.class",
+                "publication/service/model/PublicationSweepFailed.class",
+                "publication/service/model/PublicationSweepProgress.class",
                 "publication/service/exception/AddKickOutcomeUnknownException.class",
+                "publication/service/exception/InvalidPublicationSweepLimitsException.class",
+                "publication/service/exception/PublicationSweepTransactionAlreadyActiveException.class",
+                "publication/service/exception/UnexpectedPublicationSweepDeleteCountException.class",
                 "publication/service/model/PublicationWindow.class",
                 "question/domain/QQuestionPreset.class",
                 "question/domain/QQuestionPresetChoice.class",
@@ -99,7 +113,7 @@ class ProductArtifactIsolationTest {
   }
 
   @Test
-  @DisplayName("기본 Flyway 위치에는 제품 V1~V7만 있고 스파이크 마이그레이션은 없다")
+  @DisplayName("기본 Flyway 위치에는 제품 V1~V8만 있고 스파이크 마이그레이션은 없다")
   void defaultMigrationLocationContainsOnlyProductMigrations() throws Exception {
     var locations = ApiApplication.class.getClassLoader().getResources("db/migration");
     assertThat(locations.hasMoreElements()).isTrue();
@@ -113,7 +127,8 @@ class ProductArtifactIsolationTest {
                 "V4__create_publication_idempotency.sql",
                 "V5__add_publication_claim_identity.sql",
                 "V6__seed_mvp_presets.sql",
-                "V7__create_room_memberships.sql");
+                "V7__create_room_memberships.sql",
+                "V8__index_publication_idempotency_sweep_candidates.sql");
       }
     }
   }

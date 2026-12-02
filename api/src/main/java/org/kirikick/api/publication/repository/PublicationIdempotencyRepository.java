@@ -8,6 +8,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
@@ -23,7 +24,10 @@ import org.kirikick.api.publication.repository.model.LockedReservation;
 import org.kirikick.api.publication.repository.model.PublicationClaim;
 import org.kirikick.api.publication.repository.model.PublicationReplay;
 import org.kirikick.api.publication.repository.model.PublicationReservation;
+import org.kirikick.api.publication.repository.model.PublicationSweepCandidate;
+import org.kirikick.api.publication.repository.model.PublicationSweepLock;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -39,12 +43,9 @@ public class PublicationIdempotencyRepository {
       long userId, PublicationRequestKey requestKey, PublicationInput input) {
     if (input.kind() != PublicationKind.NK_CREATE)
       throw new DomainException(PublicationErrorCode.INVALID_PUBLICATION_TARGET);
-    Optional<PublicationClaim> first = tryClaim(userId, requestKey, input);
-    if (first.isPresent()) return first.get();
-    PublicationIdempotencyRecord locked =
-        findForUpdate(userId, requestKey)
-            .orElseThrow(
-                () -> new DomainException(PublicationErrorCode.PUBLICATION_CLAIM_STATE_INVALID));
+    LockedReservation reservation = acquireClaimOrExisting(userId, requestKey, input);
+    if (reservation instanceof PublicationClaim claim) return claim;
+    PublicationIdempotencyRecord locked = readRecord((ExistingReservation) reservation);
     PublicationReplay original = restore(locked);
     Instant cutoff = clock.readCurrentTime();
     if (!cutoff.isBefore(locked.recordExpiresAt())) return replaceExpired(locked, input, cutoff);
@@ -58,11 +59,18 @@ public class PublicationIdempotencyRepository {
       long userId, PublicationRequestKey requestKey, PublicationInput input) {
     if (input.kind() != PublicationKind.NK_KICK_ADD)
       throw new DomainException(PublicationErrorCode.INVALID_PUBLICATION_TARGET);
-    Optional<PublicationClaim> first = tryClaim(userId, requestKey, input);
-    if (first.isPresent()) return first.get();
-    return findRawForUpdate(userId, requestKey)
-        .orElseThrow(
-            () -> new DomainException(PublicationErrorCode.PUBLICATION_CLAIM_STATE_INVALID));
+    return acquireClaimOrExisting(userId, requestKey, input);
+  }
+
+  private LockedReservation acquireClaimOrExisting(
+      long userId, PublicationRequestKey requestKey, PublicationInput input) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+      Optional<PublicationClaim> claim = tryClaim(userId, requestKey, input);
+      if (claim.isPresent()) return claim.get();
+      Optional<ExistingReservation> existing = findRawForUpdate(userId, requestKey);
+      if (existing.isPresent()) return existing.get();
+    }
+    throw new DomainException(PublicationErrorCode.PUBLICATION_CLAIM_STATE_INVALID);
   }
 
   /**
@@ -211,6 +219,110 @@ public class PublicationIdempotencyRepository {
     return findRawForUpdate(userId, requestKey).map(PublicationIdempotencyRepository::readRecord);
   }
 
+  /**
+   * Validates a completed stored record without changing its generation or applying request policy.
+   */
+  // Known record corruption is a batch exclusion, not a rollback-only transaction.
+  @Transactional(propagation = Propagation.MANDATORY, noRollbackFor = DomainException.class)
+  public Instant requireCompletedRecordExpiresAt(ExistingReservation existing) {
+    PublicationIdempotencyRecord record = readRecord(existing);
+    restore(record);
+    return record.recordExpiresAt();
+  }
+
+  public List<PublicationSweepCandidate> findSweepCandidates(
+      Instant cutoff,
+      @Nullable Instant afterExpiry,
+      long afterUserId,
+      @Nullable PublicationRequestKey afterKey,
+      int limit) {
+    String after =
+        afterExpiry == null
+            ? ""
+            : """
+            and (record_expires_at, user_id, request_key) > (:afterExpiry, :afterUserId, :afterKey)
+            """;
+    var query =
+        jdbc.sql(
+                """
+                select record_expires_at, user_id, request_key, claim_id, game_id
+                from publication_idempotency
+                where game_id is not null and record_expires_at is not null
+                  and isfinite(record_expires_at) and record_expires_at <= :cutoff
+                """
+                    + after
+                    + """
+                    order by record_expires_at, user_id, request_key
+                    limit :limit
+                    """)
+            .param("cutoff", cutoff.atOffset(UTC))
+            .param("limit", limit);
+    if (afterExpiry != null) {
+      var cursorKey = Objects.requireNonNull(afterKey, "Missing sweep cursor key");
+      query
+          .param("afterExpiry", afterExpiry.atOffset(UTC))
+          .param("afterUserId", afterUserId)
+          .param("afterKey", cursorKey.value());
+    }
+    return query
+        .query((row, rowNum) ->
+            new PublicationSweepCandidate(
+                row.getObject("record_expires_at", OffsetDateTime.class).toInstant(),
+                row.getLong("user_id"),
+                new PublicationRequestKey(row.getString("request_key")),
+                row.getObject("claim_id", UUID.class),
+                row.getLong("game_id")))
+        .list();
+  }
+
+  public Optional<PublicationSweepLock> lockForSweep(PublicationSweepCandidate candidate) {
+    return jdbc.sql(
+            """
+            select user_id, request_key, normalized_input, game_id,
+                   record_expires_at::text as raw_expiry, claim_id,
+                   isfinite(record_expires_at) finite_expiry,
+                   (claim_id = :claimId and game_id = :gameId
+                    and record_expires_at = :expiresAt) as same_generation
+            from publication_idempotency
+            where user_id = :userId and request_key = :requestKey
+            for update skip locked
+            """)
+        .param("userId", candidate.userId())
+        .param("requestKey", candidate.requestKey().value())
+        .param("claimId", candidate.claimId())
+        .param("gameId", candidate.gameId())
+        .param("expiresAt", candidate.recordExpiresAt().atOffset(UTC))
+        .query((row, rowNum) ->
+            new PublicationSweepLock(readExisting(row), row.getBoolean("same_generation")))
+        .optional();
+  }
+
+  public int deleteForSweep(PublicationSweepCandidate candidate) {
+    return jdbc.sql(
+            """
+            delete from publication_idempotency
+            where user_id = :userId and request_key = :requestKey and claim_id = :claimId
+              and game_id = :gameId and record_expires_at = :expiresAt
+            """)
+        .param("userId", candidate.userId())
+        .param("requestKey", candidate.requestKey().value())
+        .param("claimId", candidate.claimId())
+        .param("gameId", candidate.gameId())
+        .param("expiresAt", candidate.recordExpiresAt().atOffset(UTC))
+        .update();
+  }
+
+  private static ExistingReservation readExisting(ResultSet row) throws SQLException {
+    return new ExistingReservation(
+        row.getLong("user_id"),
+        new PublicationRequestKey(row.getString("request_key")),
+        row.getString("normalized_input"),
+        row.getObject("game_id", Long.class),
+        row.getString("raw_expiry"),
+        row.getBoolean("finite_expiry"),
+        row.getObject("claim_id", UUID.class));
+  }
+
   private Optional<ExistingReservation> findRawForUpdate(
       long userId, PublicationRequestKey requestKey) {
     return jdbc.sql(
@@ -223,15 +335,7 @@ public class PublicationIdempotencyRepository {
             """)
         .param("userId", userId)
         .param("requestKey", requestKey.value())
-        .query((row, rowNum) ->
-            new ExistingReservation(
-                row.getLong("user_id"),
-                new PublicationRequestKey(row.getString("request_key")),
-                row.getString("normalized_input"),
-                row.getObject("game_id", Long.class),
-                row.getString("raw_expiry"),
-                row.getBoolean("finite_expiry"),
-                row.getObject("claim_id", UUID.class)))
+        .query((row, rowNum) -> readExisting(row))
         .optional();
   }
 

@@ -168,3 +168,24 @@ CookieManager 검사는 캡처한 HTTP 응답의 적용·본문 선택 모델이
 관련 인증 회귀와 전체 검증은 target 실행 뒤에 수행한다. `spotbugsMain`은 `api/main` 바이트코드를 분석하며 신규 테스트 소스를 분석하는 검사가 아니다.
 
 여섯 실행 케이스는 현재 계약을 유지할 회귀 후보다. 결과는 정상 조합 허용·교차 거절·상태 보존·재취득 복구의 **BE/client-model 계약 확인**으로 분류하며 제품 결함이나 FE 복구 성공을 뜻하지 않는다. 별도 결함이 관찰되지 않으면 tests-only PR로 검토한다. 격리 실행·소스 해시 대조·실패 메시지 진단은 일회성 검증 기록으로 구분하며, 실제 실행 시점과 결과는 해당 소스에 대응하는 별도 기록으로 남긴다.
+
+
+## 만료된 출제 멱등 기록 스위퍼 (#77)
+
+`PublicationIdempotencySweepService`는 HTTP·스케줄러 없이 수동 호출하는 내부 배치다.
+Grace 설정과 무관하게 저장된 만료 시각과 기존 성공 복구 검증만 사용한다.
+실제 외부 트랜잭션에서는 호출할 수 없고, 기존 TM의 REQUIRED/READ COMMITTED로 실행한다.
+
+- 두 양의 상한을 명시하며 `deleteLimit <= candidateLimit`이다. 운영 기본값은 없다.
+- null cursor로 시작하고 COMMITTED의 nextCursor를 끝까지 잇는다. 다음 null-start 순회에서 잠금 해제 행을 재방문한다.
+- 실패·커밋 미확인 결과는 삭제 성공 0만 반환하며 다음 cursor나 잠정 집계가 없다. 입력 cursor로 재시도한다.
+- COMMIT_UNCONFIRMED는 실제 커밋·롤백 어느 쪽도 단정하지 않는다.
+- 기존 phase1 fixture 기본 migration target은 5다. 스위퍼 시험만 target 8을 명시한다.
+
+```sh
+./gradlew :api:test --tests '*PublicationIdempotencySweep*Test' --tests '*PublicationSchemaMigrationTest' --tests '*MvpPresetSeedMigrationPostgresTest' --rerun-tasks --no-daemon
+```
+
+시험은 PG17 Testcontainers의 격리 schema에서 수행한다. 독립 DB/XID 관측은 시험 결과 대조용이며 제품 판정 입력이 아니다.
+대표 SELECT의 EXPLAIN/BUFFERS와 인덱스 생성 시간은 격리 fixture의 관측일 뿐 운영 스캔 비용·배포 lock 시간의 상한이 아니다.
+운영 호출 주기·크기·활성화·배포·운영 DB 적용은 이 변경에 포함하지 않는다.

@@ -1,6 +1,7 @@
 package org.kirikick.api.publication.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.BDDMockito.given;
@@ -21,6 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.kirikick.api.common.exception.DomainException;
 import org.kirikick.api.common.infra.DbTimeSource;
 import org.kirikick.api.config.PublicationProperties;
 import org.kirikick.api.game.repository.ChoiceRepository;
@@ -28,12 +30,16 @@ import org.kirikick.api.game.repository.GameRepository;
 import org.kirikick.api.publication.domain.PublicationInput;
 import org.kirikick.api.publication.domain.PublicationKind;
 import org.kirikick.api.publication.domain.PublicationRequestKey;
+import org.kirikick.api.publication.domain.exception.PublicationErrorCode;
 import org.kirikick.api.publication.infra.PublicationCommitObserver;
 import org.kirikick.api.publication.repository.PublicationIdempotencyRepository;
 import org.kirikick.api.publication.repository.model.ExistingReservation;
+import org.kirikick.api.publication.repository.model.PublicationClaim;
 import org.kirikick.api.publication.repository.model.PublicationReplay;
 import org.kirikick.api.question.repository.QuestionPresetChoiceRepository;
 import org.kirikick.api.question.repository.QuestionPresetRepository;
+import org.kirikick.api.room.domain.RoomResultState;
+import org.kirikick.api.room.domain.RoomStatus;
 import org.kirikick.api.room.repository.RoomRepository;
 import org.kirikick.api.room.repository.projection.PublicationState;
 import org.kirikick.api.user.domain.User;
@@ -102,6 +108,91 @@ class AddKickToRoomServiceTest {
     then(dependencies.records).should(never()).completeClaim(any(), anyLong(), any());
     then(dependencies.observer).should(times(1)).observe(any());
     assertThat(dependencies.observing).isFalse();
+  }
+
+  @Test
+  @DisplayName("기존 기록 resolve 실패는 동일 add 명령에서 reserve를 다시 호출하지 않는다")
+  void doesNotRetryReservationWhenResolveFails() {
+    Dependencies dependencies = new Dependencies();
+    ExistingReservation existing = mock(ExistingReservation.class);
+    PublicationInput input = input();
+    User user = mock(User.class);
+    PublicationState room = mock(PublicationState.class);
+    given(
+            dependencies.records.reserveNkKickAdd(
+                USER_ID, new PublicationRequestKey("resolve"), input))
+        .willReturn(existing);
+    given(dependencies.users.findByUuid(USER_UUID)).willReturn(Optional.of(user));
+    given(user.getId()).willReturn(USER_ID);
+    given(dependencies.users.lockAndFindStatusById(USER_ID))
+        .willReturn(Optional.of(UserStatus.ACTIVE.name()));
+    given(dependencies.rooms.lockAndFindPublicationStateById(ROOM_ID))
+        .willReturn(Optional.of(room));
+    given(room.getHostUserId()).willReturn(USER_ID);
+    given(room.getOpenedAtPresent()).willReturn(true);
+    given(room.getClosesAtPresent()).willReturn(true);
+    given(room.getOpenedAtFinite()).willReturn(true);
+    given(room.getClosesAtFinite()).willReturn(true);
+    given(room.getRawOpenedAt()).willReturn("2030-01-01 00:00:00+00");
+    given(room.getRawClosesAt()).willReturn("2030-01-02 00:00:00+00");
+    given(dependencies.clock.readCurrentTime()).willReturn(OPENED_AT.plusSeconds(1));
+    RuntimeException failure = new IllegalStateException("resolve");
+    given(dependencies.records.resolveNkKickAdd(existing, input, OPENED_AT.plusSeconds(1)))
+        .willThrow(failure);
+
+    assertThatThrownBy(() ->
+            dependencies.service().add(USER_UUID, new PublicationRequestKey("resolve"), input))
+        .isSameAs(failure);
+
+    then(dependencies.records)
+        .should(times(1))
+        .reserveNkKickAdd(USER_ID, new PublicationRequestKey("resolve"), input);
+    then(dependencies.records)
+        .should(times(1))
+        .resolveNkKickAdd(existing, input, OPENED_AT.plusSeconds(1));
+    then(dependencies.records).should(never()).completeClaim(any(), anyLong(), any());
+  }
+
+  @Test
+  @DisplayName("FINAL 정책 거절은 동일 add 명령에서 reserve를 다시 호출하지 않는다")
+  void doesNotRetryReservationWhenFinalPolicyRejectsClaim() {
+    Dependencies dependencies = new Dependencies();
+    PublicationInput input = input();
+    PublicationClaim claim =
+        new PublicationClaim(
+            USER_ID, new PublicationRequestKey("final"), input, "1", UUID.randomUUID());
+    User user = mock(User.class);
+    PublicationState room = mock(PublicationState.class);
+    given(dependencies.records.reserveNkKickAdd(USER_ID, new PublicationRequestKey("final"), input))
+        .willReturn(claim);
+    given(dependencies.users.findByUuid(USER_UUID)).willReturn(Optional.of(user));
+    given(user.getId()).willReturn(USER_ID);
+    given(dependencies.users.lockAndFindStatusById(USER_ID))
+        .willReturn(Optional.of(UserStatus.ACTIVE.name()));
+    given(dependencies.rooms.lockAndFindPublicationStateById(ROOM_ID))
+        .willReturn(Optional.of(room));
+    given(room.getHostUserId()).willReturn(USER_ID);
+    given(room.getOpenedAtPresent()).willReturn(true);
+    given(room.getClosesAtPresent()).willReturn(true);
+    given(room.getOpenedAtFinite()).willReturn(true);
+    given(room.getClosesAtFinite()).willReturn(true);
+    given(room.getRawOpenedAt()).willReturn("2030-01-01 00:00:00+00");
+    given(room.getRawClosesAt()).willReturn("2030-01-02 00:00:00+00");
+    given(room.getStatus()).willReturn(RoomStatus.OPEN.name());
+    given(room.getResultState()).willReturn(RoomResultState.FINAL.name());
+    given(dependencies.clock.readCurrentTime()).willReturn(OPENED_AT.plusSeconds(1));
+
+    assertThatThrownBy(
+            () -> dependencies.service().add(USER_UUID, new PublicationRequestKey("final"), input))
+        .isInstanceOf(DomainException.class)
+        .extracting(error -> ((DomainException) error).getErrorCode())
+        .isEqualTo(PublicationErrorCode.ROOM_INTAKE_CLOSED);
+
+    then(dependencies.records)
+        .should(times(1))
+        .reserveNkKickAdd(USER_ID, new PublicationRequestKey("final"), input);
+    then(dependencies.records).should(never()).resolveNkKickAdd(any(), any(), any());
+    then(dependencies.records).should(never()).completeClaim(any(), anyLong(), any());
   }
 
   private static PublicationInput input() {

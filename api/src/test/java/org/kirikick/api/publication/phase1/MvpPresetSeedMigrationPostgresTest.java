@@ -158,7 +158,7 @@ class MvpPresetSeedMigrationPostgresTest {
     }
   }
 
-  private static void assertCatalog(JdbcClient jdbc, int existingPresets) {
+  static void assertCatalog(JdbcClient jdbc, int existingPresets) {
     assertThat(jdbc.sql("select count(*) from question_presets").query(Long.class).single())
         .isEqualTo(12L + existingPresets);
     assertThat(jdbc.sql("select count(*) from question_preset_choices").query(Long.class).single())

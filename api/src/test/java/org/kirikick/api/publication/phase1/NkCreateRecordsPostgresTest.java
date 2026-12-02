@@ -2,6 +2,8 @@ package org.kirikick.api.publication.phase1;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import java.sql.SQLException;
 import java.time.Duration;
@@ -82,6 +84,7 @@ class NkCreateRecordsPostgresTest {
       assertThat(replay.roomId()).isEqualTo(f.room());
       assertThat(replay.closesAt()).isEqualTo(replay.openedAt().plusSeconds(86400));
       var old = f.input();
+      PublicationIdempotencyRepository conflictRequester = spy(records);
       var changedChoice = new ArrayList<>(old.choiceIds());
       changedChoice.set(3, old.choiceIds().getLast() + 10);
       for (var changed :
@@ -116,13 +119,14 @@ class NkCreateRecordsPostgresTest {
                   old.choiceIds().get(1)))) {
         assertThatThrownBy(() ->
                 tx.execute(status ->
-                    records.reserveNkCreate(
+                    conflictRequester.reserveNkCreate(
                         f.user(), new PublicationRequestKey("replay"), changed)))
             .isInstanceOfSatisfying(
                 DomainException.class,
                 err ->
                     assertThat(err.getErrorCode())
                         .isEqualTo(PublicationErrorCode.IDEMPOTENCY_KEY_CONFLICT));
+        verify(conflictRequester).tryClaim(f.user(), new PublicationRequestKey("replay"), changed);
       }
       assertThat(row(db, f, "replay")).isEqualTo(before);
     });
@@ -518,14 +522,17 @@ class NkCreateRecordsPostgresTest {
 
   private static void assertUnreadable(
       TransactionTemplate tx, PublicationIdempotencyRepository records, Fixture f, String key) {
+    PublicationIdempotencyRepository requestingRecords = spy(records);
     assertThatThrownBy(() ->
             tx.execute(status ->
-                records.reserveNkCreate(f.user(), new PublicationRequestKey(key), f.input())))
+                requestingRecords.reserveNkCreate(
+                    f.user(), new PublicationRequestKey(key), f.input())))
         .isInstanceOfSatisfying(
             DomainException.class,
             err ->
                 assertThat(err.getErrorCode())
                     .isEqualTo(PublicationErrorCode.UNREADABLE_PUBLICATION_RECORD));
+    verify(requestingRecords).tryClaim(f.user(), new PublicationRequestKey(key), f.input());
   }
 
   @Test
