@@ -1,6 +1,8 @@
 package org.kirikick.api.publication.phase1;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.BDDMockito.willAnswer;
+import static org.mockito.Mockito.spy;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -22,6 +24,7 @@ import org.kirikick.api.publication.domain.PublicationInput;
 import org.kirikick.api.publication.domain.PublicationKind;
 import org.kirikick.api.publication.domain.PublicationRequestKey;
 import org.kirikick.api.publication.repository.PublicationIdempotencyRepository;
+import org.kirikick.api.publication.repository.model.ExistingReservation;
 import org.kirikick.api.publication.repository.model.PublicationClaim;
 import org.kirikick.api.publication.repository.model.PublicationSweepCandidate;
 import org.kirikick.api.publication.repository.model.PublicationSweepLock;
@@ -30,6 +33,10 @@ import org.kirikick.api.publication.service.PublicationResult;
 import org.kirikick.api.publication.service.model.PublicationSweepCommitted;
 import org.kirikick.api.publication.service.model.PublicationSweepFailed;
 import org.kirikick.api.publication.service.model.PublicationSweepResult;
+import org.kirikick.api.publication.service.model.PublicationSweepStage;
+import org.kirikick.api.publication.service.model.PublicationSweepStatus;
+import org.mockito.ArgumentMatchers;
+import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.PlatformTransactionManager;
 
@@ -142,8 +149,12 @@ class PublicationIdempotencySweepOverlapPostgresTest {
                   context, fixture, fixture.oldInput());
           PublicationIdempotencySweepRequestRacePostgresTest.prepareExpiredFixture(
               jdbc, fixture, old);
+          var rereadGameIds = new ConcurrentLinkedQueue<Long>();
           PausingRepository records =
-              new PausingRepository(jdbc, context.getBean(DbTimeSource.class), true);
+              new PausingRepository(
+                  observeRereadGames(jdbc, rereadGameIds),
+                  context.getBean(DbTimeSource.class),
+                  true);
           PublicationIdempotencySweepService sweep =
               new PublicationIdempotencySweepService(
                   records,
@@ -165,8 +176,14 @@ class PublicationIdempotencySweepOverlapPostgresTest {
               assertWaitsOn(jdbc, records.requestPids().getFirst(), records.sweepPid);
               records.releaseSweepCommit.countDown();
               assertThat(sweepResult.get(8, TimeUnit.SECONDS))
-                  .isInstanceOf(PublicationSweepFailed.class);
+                  .isInstanceOfSatisfying(
+                      PublicationSweepFailed.class,
+                      failed -> {
+                        assertThat(failed.status()).isEqualTo(PublicationSweepStatus.BATCH_FAILED);
+                        assertThat(failed.stage()).isEqualTo(PublicationSweepStage.WORK);
+                      });
               PublicationResult replacement = request.get(8, TimeUnit.SECONDS);
+              assertThat(rereadGameIds).containsExactly(old.gameId());
               assertThat(replacement.created()).isTrue();
               assertThat(currentGame(jdbc, fixture.userId(), fixture.key()))
                   .isNotEqualTo(old.gameId());
@@ -289,8 +306,12 @@ class PublicationIdempotencySweepOverlapPostgresTest {
           PublicationIdempotencySweepRequestRacePostgresTest.prepareExpiredFixture(
               jdbc, fixture, old);
           long gamesBefore = jdbc.sql("select count(*) from games").query(Long.class).single();
+          var rereadGameIds = new ConcurrentLinkedQueue<Long>();
           DeleteFirstRepository records =
-              new DeleteFirstRepository(jdbc, context.getBean(DbTimeSource.class), rollback);
+              new DeleteFirstRepository(
+                  observeRereadGames(jdbc, rereadGameIds),
+                  context.getBean(DbTimeSource.class),
+                  rollback);
           PublicationIdempotencySweepService sweep =
               new PublicationIdempotencySweepService(
                   records,
@@ -312,10 +333,15 @@ class PublicationIdempotencySweepOverlapPostgresTest {
               assertThat(sweepOutcome)
                   .isInstanceOf(
                       rollback ? PublicationSweepFailed.class : PublicationSweepCommitted.class);
-              if (!rollback) {
+              if (rollback) {
+                var failed = (PublicationSweepFailed) sweepOutcome;
+                assertThat(failed.status()).isEqualTo(PublicationSweepStatus.BATCH_FAILED);
+                assertThat(failed.stage()).isEqualTo(PublicationSweepStage.WORK);
+              } else {
                 assertThat(((PublicationSweepCommitted) sweepOutcome).committedDeleted()).isOne();
               }
               PublicationResult replacement = awaitFuture(request);
+              if (rollback) assertThat(rereadGameIds).containsExactly(old.gameId());
               assertThat(replacement.created()).isTrue();
               assertThat(currentGame(jdbc, fixture.userId(), fixture.key()))
                   .isNotEqualTo(old.gameId());
@@ -499,6 +525,47 @@ class PublicationIdempotencySweepOverlapPostgresTest {
     throw new AssertionError("did not observe request PK reread waiting on sweeper");
   }
 
+  private static JdbcClient observeRereadGames(
+      JdbcClient jdbc, ConcurrentLinkedQueue<Long> rereadGameIds) {
+    JdbcClient observed = spy(jdbc);
+    willAnswer(
+            sqlCall -> {
+              JdbcClient.StatementSpec statement =
+                  (JdbcClient.StatementSpec) sqlCall.callRealMethod();
+              String sql = sqlCall.getArgument(0);
+              if (!sql.contains("raw_expiry")
+                  || !sql.contains("for update")
+                  || sql.contains("skip locked")) {
+                return statement;
+              }
+              JdbcClient.StatementSpec observedStatement = spy(statement);
+              willAnswer(
+                      mapping -> {
+                        var query = spy((JdbcClient.MappedQuerySpec<?>) mapping.callRealMethod());
+                        willAnswer(
+                                fetch -> {
+                                  Optional<?> result = (Optional<?>) fetch.callRealMethod();
+                                  result.ifPresent(value -> {
+                                    if (value instanceof ExistingReservation existing
+                                        && existing.gameId() != null) {
+                                      rereadGameIds.add(existing.gameId());
+                                    }
+                                  });
+                                  return result;
+                                })
+                            .given(query)
+                            .optional();
+                        return query;
+                      })
+                  .given(observedStatement)
+                  .query(ArgumentMatchers.<RowMapper<?>>any());
+              return observedStatement;
+            })
+        .given(observed)
+        .sql(ArgumentMatchers.any(String.class));
+    return observed;
+  }
+
   private static long currentGame(JdbcClient jdbc, long userId, String key) {
     return jdbc.sql(
             "select game_id from publication_idempotency where user_id = :userId and request_key = :key")
@@ -509,8 +576,12 @@ class PublicationIdempotencySweepOverlapPostgresTest {
   }
 
   private static void await(CountDownLatch latch) {
+    await(latch, 8);
+  }
+
+  private static void await(CountDownLatch latch, long timeoutSeconds) {
     try {
-      if (!latch.await(8, TimeUnit.SECONDS))
+      if (!latch.await(timeoutSeconds, TimeUnit.SECONDS))
         throw new AssertionError("request never completed INSERT DO NOTHING");
     } catch (InterruptedException exception) {
       Thread.currentThread().interrupt();
@@ -594,7 +665,8 @@ class PublicationIdempotencySweepOverlapPostgresTest {
       int deleted = super.deleteForSweep(candidate);
       assertThat(deleted).isOne();
       sweepDeleteIssued.countDown();
-      await(releaseSweepCommit);
+      // Two consecutive lock observations can each take seven seconds.
+      await(releaseSweepCommit, 20);
       if (rollbackAfterDelete) throw new IllegalStateException("test-only sweep rollback");
       return deleted;
     }

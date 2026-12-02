@@ -26,9 +26,11 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -46,6 +48,7 @@ import org.kirikick.api.publication.domain.PublicationKind;
 import org.kirikick.api.publication.domain.PublicationRequestKey;
 import org.kirikick.api.publication.repository.PublicationIdempotencyRepository;
 import org.kirikick.api.publication.repository.model.PublicationClaim;
+import org.kirikick.api.publication.repository.model.PublicationSweepCandidate;
 import org.kirikick.api.publication.service.PublicationIdempotencySweepService;
 import org.kirikick.api.publication.service.exception.PublicationSweepTransactionAlreadyActiveException;
 import org.kirikick.api.publication.service.model.PublicationSweepCommitted;
@@ -290,9 +293,13 @@ class PublicationIdempotencySweepPostgresTest {
           Fixture fixture = fixture(direct, PublicationKind.NK_KICK_ADD);
           complete(directTx, directRecords, fixture, Instant.parse("2000-01-01T00:00:00Z"));
 
+          Fixture other = fixture(direct, PublicationKind.NK_CREATE);
+          complete(directTx, directRecords, other, Instant.parse("2000-01-01T00:00:01Z"));
           AtomicReference<String> xid = new AtomicReference<>();
           AtomicBoolean abortOnce = new AtomicBoolean(true);
-          DataSource faulting = commitFailureBeforeDelegate(pool, xid, abortOnce);
+          AtomicInteger observedDeletes = new AtomicInteger();
+          DataSource faulting =
+              commitFailureBeforeDelegate(pool, xid, abortOnce, observedDeletes, fixture, other);
           JdbcClient faultJdbc = JdbcClient.create(faulting);
           DbTimeSource faultClock = new DbTimeSource(faultJdbc);
           var sweeper =
@@ -301,12 +308,14 @@ class PublicationIdempotencySweepPostgresTest {
                   faultClock,
                   new DataSourceTransactionManager(faulting));
 
-          var result = (PublicationSweepFailed) sweeper.sweep(1, 1, null);
+          var result = (PublicationSweepFailed) sweeper.sweep(2, 2, null);
 
           assertThat(result.status()).isEqualTo(PublicationSweepStatus.COMMIT_UNCONFIRMED);
           assertThat(result.stage()).isEqualTo(PublicationSweepStage.COMMIT_OR_COMPLETION);
           assertThat(result.committedDeleted()).isZero();
+          assertThat(observedDeletes).hasValue(2);
           assertThat(rowCount(direct, fixture)).isOne();
+          assertThat(rowCount(direct, other)).isOne();
           assertThat(xid.get()).isNotBlank();
           assertThat(
                   direct
@@ -315,9 +324,10 @@ class PublicationIdempotencySweepPostgresTest {
                       .query(String.class)
                       .single())
               .isEqualTo("aborted");
-          var retry = (PublicationSweepCommitted) sweeper.sweep(1, 1, null);
-          assertThat(retry.committedDeleted()).isOne();
+          var retry = (PublicationSweepCommitted) sweeper.sweep(2, 2, null);
+          assertThat(retry.committedDeleted()).isEqualTo(2);
           assertThat(rowCount(direct, fixture)).isZero();
+          assertThat(rowCount(direct, other)).isZero();
         });
   }
 
@@ -413,12 +423,28 @@ class PublicationIdempotencySweepPostgresTest {
       Fixture second = fixture(db, PublicationKind.NK_CREATE);
       Fixture third = fixture(db, PublicationKind.NK_KICK_ADD);
       complete(tx, records, first, Instant.parse("2000-01-01T00:00:00Z"));
-      complete(tx, records, second, Instant.parse("2000-01-01T00:00:01Z"));
+      complete(tx, records, second, Instant.parse("2000-01-01T00:00:00Z"));
       complete(tx, records, third, Instant.parse("2000-01-01T00:00:02Z"));
 
       var one = (PublicationSweepCommitted) sweeper.sweep(3, 1, null);
       assertThat(one.committedDeleted()).isOne();
       assertThat(one.nextCursor()).isNotNull();
+      var cursor = one.nextCursor();
+      assertThat(cursor.recordExpiresAt()).isEqualTo(Instant.parse("2000-01-01T00:00:00Z"));
+      assertThat(cursor.userId()).isEqualTo(first.userId());
+      assertThat(cursor.requestKey()).isEqualTo(first.requestKey());
+      assertThat(rowCount(db, first)).isZero();
+      var remaining =
+          tx.execute(status ->
+              records.findSweepCandidates(
+                  cursor.scanCutoff(),
+                  cursor.recordExpiresAt(),
+                  cursor.userId(),
+                  cursor.requestKey(),
+                  3));
+      assertThat(remaining)
+          .extracting(PublicationSweepCandidate::requestKey)
+          .containsExactly(second.requestKey(), third.requestKey());
       assertThat(rowCount(db, second)).isOne();
       assertThat(rowCount(db, third)).isOne();
 
@@ -623,10 +649,19 @@ class PublicationIdempotencySweepPostgresTest {
               spy(new PublicationIdempotencyRepository(db, clock));
           PublicationIdempotencyRepository bRecords =
               new PublicationIdempotencyRepository(db, clock);
+          AtomicInteger aPid = new AtomicInteger();
+          AtomicReference<String> aXid = new AtomicReference<>();
           CountDownLatch locked = new CountDownLatch(1);
           CountDownLatch releaseA = new CountDownLatch(1);
           willAnswer(
                   invocation -> {
+                    db.sql("select pg_backend_pid(), pg_current_xact_id()::text")
+                        .query((row, rowNum) -> {
+                          aPid.set(row.getInt(1));
+                          aXid.set(row.getString(2));
+                          return true;
+                        })
+                        .single();
                     Object value = invocation.callRealMethod();
                     locked.countDown();
                     try {
@@ -647,32 +682,51 @@ class PublicationIdempotencySweepPostgresTest {
           var b =
               new PublicationIdempotencySweepService(
                   bRecords, clock, context.getBean(PlatformTransactionManager.class));
-          var aFuture =
-              CompletableFuture.supplyAsync(() -> (PublicationSweepCommitted) a.sweep(1, 1, null));
-          Throwable bFailure = null;
-          try {
-            assertThat(locked.await(20, TimeUnit.SECONDS)).isTrue();
-            var bResult = (PublicationSweepCommitted) b.sweep(1, 1, null);
-            assertThat(bResult.stats().selected()).isOne();
-            assertThat(bResult.stats().unacquiredOrMissing()).isOne();
-            assertThat(bResult.committedDeleted()).isZero();
-          } catch (InterruptedException failure) {
-            Thread.currentThread().interrupt();
-            var interrupted = new IllegalStateException(failure);
-            bFailure = interrupted;
-            throw interrupted;
-          } catch (RuntimeException | Error failure) {
-            bFailure = failure;
-            throw failure;
-          } finally {
-            releaseA.countDown();
+          try (ExecutorService aExecutor = Executors.newSingleThreadExecutor()) {
+            var aFuture = aExecutor.submit(() -> (PublicationSweepCommitted) a.sweep(1, 1, null));
+            Throwable bFailure = null;
             try {
-              assertThat(aFuture.orTimeout(20, TimeUnit.SECONDS).join().committedDeleted()).isOne();
+              assertThat(locked.await(20, TimeUnit.SECONDS)).isTrue();
+              var bResult = (PublicationSweepCommitted) b.sweep(1, 1, null);
+              assertThat(bResult.stats().selected()).isOne();
+              assertThat(bResult.stats().unacquiredOrMissing()).isOne();
+              assertThat(bResult.committedDeleted()).isZero();
+            } catch (InterruptedException failure) {
+              Thread.currentThread().interrupt();
+              var interrupted = new IllegalStateException(failure);
+              bFailure = interrupted;
+              throw interrupted;
             } catch (RuntimeException | Error failure) {
-              if (bFailure != null) {
-                bFailure.addSuppressed(failure);
-              } else {
-                throw failure;
+              bFailure = failure;
+              throw failure;
+            } finally {
+              releaseA.countDown();
+              try {
+                assertThat(aFuture.get(20, TimeUnit.SECONDS).committedDeleted()).isOne();
+              } catch (Exception | Error failure) {
+                if (failure instanceof TimeoutException
+                    || failure instanceof InterruptedException) {
+                  aFuture.cancel(true);
+                  try {
+                    db.sql(
+                            """
+                            select pg_terminate_backend(pid) from pg_stat_activity
+                            where pid = :pid and backend_xid::text = :xid
+                            """)
+                        .param("pid", aPid.get())
+                        .param("xid", aXid.get())
+                        .query(Boolean.class)
+                        .optional();
+                  } catch (RuntimeException | Error cancellationFailure) {
+                    failure.addSuppressed(cancellationFailure);
+                  }
+                }
+                if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+                if (bFailure != null) {
+                  bFailure.addSuppressed(failure);
+                } else {
+                  throw new AssertionError("A sweep did not finish successfully", failure);
+                }
               }
             }
           }
@@ -1040,7 +1094,11 @@ class PublicationIdempotencySweepPostgresTest {
   }
 
   private static DataSource commitFailureBeforeDelegate(
-      DataSource delegate, AtomicReference<String> xid, AtomicBoolean abortOnce) {
+      DataSource delegate,
+      AtomicReference<String> xid,
+      AtomicBoolean abortOnce,
+      AtomicInteger observedDeletes,
+      Fixture... affected) {
     return (DataSource)
         Proxy.newProxyInstance(
             DataSource.class.getClassLoader(),
@@ -1059,6 +1117,19 @@ class PublicationIdempotencySweepPostgresTest {
                       if (connectionMethod.getName().equals("commit")
                           && abortOnce.compareAndSet(true, false)) {
                         xid.set(currentXid(connection));
+                        try (var statement =
+                            connection.prepareStatement(
+                                "select count(*) from publication_idempotency where user_id = ? and request_key = ?")) {
+                          for (Fixture fixture : affected) {
+                            statement.setLong(1, fixture.userId());
+                            statement.setString(2, fixture.requestKey().value());
+                            try (var rows = statement.executeQuery()) {
+                              assertThat(rows.next()).isTrue();
+                              assertThat(rows.getLong(1)).isZero();
+                              observedDeletes.incrementAndGet();
+                            }
+                          }
+                        }
                         connection.rollback();
                         throw new SQLException("test-only controlled pre-commit abort");
                       }
